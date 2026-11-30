@@ -84,7 +84,7 @@ from PIL import Image, ImageDraw, ImageFont
 #     导致 1.2.16→1.2.17 的托盘更新 STAGE INVALID——安装目录未动，但更新装不上）；
 #   icons 已于 （2026-09-28）接入静态贴图：绘制挪构建侧 src/icon_pipeline.py（4 形态
 #     全量图构建期产出），运行时 tray_icons 按档加载零绘制；NOT-WIRED 申报删除。
-VERSION = "1.2.26"
+VERSION = "1.2.27"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DEFAULT_REME_ROOT = r"H:\Tools\ReMe"
 MODE_NAMES = {"minimal": "基础模式", "full": "全功能模式", "custom": "自定义模式"}
@@ -5064,30 +5064,59 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
         def install_key_field(entry, var, toggle, show_var) -> None:
             """定长占位符的交互。
 
-            一敲键就把占位符整体丢掉——否则会拼成「40 个星号 + 真 Key」这种四不像，
-            保存时还会当成用户输入写进 .env。
+            一敲键、按删除或粘贴就把占位符整体丢掉——否则 BackSpace/Delete 只会删掉
+            一个星号，剩下 39 个星号就不再等于占位符，紧接着粘贴会拼成
+            「39 个星号 + 真 Key」这种四不像，测试 401 且保存时会把脏值写进 .env。
             """
+            def is_placeholder() -> bool:
+                return var.get().strip() == KEY_MASK_PLACEHOLDER
+
             def drop_placeholder(_event=None) -> None:
-                if var.get().strip() == KEY_MASK_PLACEHOLDER:
+                if is_placeholder():
                     var.set("")
 
-            def on_key(event) -> None:
-                if event.char and event.char.isprintable():
-                    drop_placeholder()
+            def on_key(event) -> str | None:
+                if is_placeholder():
+                    if event.keysym in ("BackSpace", "Delete"):
+                        var.set("")
+                        return "break"
+                    if event.char and event.char.isprintable():
+                        var.set("")
+                return None
+
+            def on_cut(_event=None) -> str | None:
+                if is_placeholder():
+                    var.set("")
+                    return "break"
+                return None
+
+            def on_focus_in(_event=None) -> None:
+                def select_placeholder() -> None:
+                    if is_placeholder():
+                        try:
+                            entry.selection_range(0, "end")
+                            entry.icursor("end")
+                        except Exception:  # noqa: BLE001
+                            pass
+                entry.after_idle(select_placeholder)
 
             entry.bind("<KeyPress>", on_key)
             entry.bind("<<Paste>>", drop_placeholder)
+            entry.bind("<<Cut>>", on_cut)
+            entry.bind("<FocusIn>", on_focus_in, add="+")
             var.trace_add("write", lambda *_a: sync_key_toggle(entry, var, toggle, show_var))
             sync_key_toggle(entry, var, toggle, show_var)
 
         field_label(llm_holder, 2, "API Key")
-        llm_key_entry = ttk.Entry(llm_holder, textvariable=llm_key_var, width=42, show="*")
-        llm_key_entry.grid(row=2, column=1, sticky="w", pady=(8, 0))
+        llm_key_row = ttk.Frame(llm_holder)
+        llm_key_row.grid(row=2, column=1, sticky="w", pady=(8, 0))
+        llm_key_entry = ttk.Entry(llm_key_row, textvariable=llm_key_var, width=42, show="*")
+        llm_key_entry.pack(side="left")
         llm_key_show = tk.BooleanVar(value=False)
         llm_key_toggle = ttk.Checkbutton(
-            llm_holder, text="显示", variable=llm_key_show,
+            llm_key_row, text="显示", variable=llm_key_show,
             command=lambda: llm_key_entry.configure(show="" if llm_key_show.get() else "*"))
-        llm_key_toggle.grid(row=2, column=2, sticky="w", padx=(8, 0), pady=(8, 0))
+        llm_key_toggle.pack(side="left", padx=(8, 0))
         install_key_field(llm_key_entry, llm_key_var, llm_key_toggle, llm_key_show)
         inline_hint(llm_holder, 2, "（已配置；不动这里＝不改，输入新 Key 才覆盖）" if llm_key_present
                     else "（未配置；填写后保存）")
@@ -5141,13 +5170,15 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
         emb_model_entry = ttk.Entry(emb_holder, textvariable=emb_model_var, width=26)
         emb_model_entry.grid(row=2, column=1, sticky="w", pady=(8, 0))
         field_label(emb_holder, 3, "API Key")
-        emb_key_entry = ttk.Entry(emb_holder, textvariable=emb_key_var, width=42, show="*")
-        emb_key_entry.grid(row=3, column=1, sticky="w", pady=(8, 0))
+        emb_key_row = ttk.Frame(emb_holder)
+        emb_key_row.grid(row=3, column=1, sticky="w", pady=(8, 0))
+        emb_key_entry = ttk.Entry(emb_key_row, textvariable=emb_key_var, width=42, show="*")
+        emb_key_entry.pack(side="left")
         emb_key_show = tk.BooleanVar(value=False)
         emb_key_toggle = ttk.Checkbutton(
-            emb_holder, text="显示", variable=emb_key_show,
+            emb_key_row, text="显示", variable=emb_key_show,
             command=lambda: emb_key_entry.configure(show="" if emb_key_show.get() else "*"))
-        emb_key_toggle.grid(row=3, column=2, sticky="w", padx=(8, 0), pady=(8, 0))
+        emb_key_toggle.pack(side="left", padx=(8, 0))
         install_key_field(emb_key_entry, emb_key_var, emb_key_toggle, emb_key_show)
         inline_hint(emb_holder, 3, "（已配置；不动这里＝不改，输入新 Key 才覆盖）" if emb_key_present
                     else "（未配置；填写后保存）")
@@ -6147,7 +6178,9 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
                 # 措辞刻意避开「，其中 」这种通用片段：i18n 按最长片段替换，通用词会误伤别的句子
                 set_llm_status(True, f"读取到 {len(ids)} 个模型" + ("（含能力信息）" if caps else ""))
 
-            submit(lambda: fetch_models_detailed(llm_base_var.get().strip(), current_llm_key()), done)
+            base_url = llm_base_var.get().strip()
+            api_key = current_llm_key()
+            submit(lambda: fetch_models_detailed(base_url, api_key), done)
 
         def run_test() -> None:
             """Test only when the request could actually succeed: no key, no request."""
@@ -6158,11 +6191,13 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
                 messagebox.showwarning(APP_NAME, "请先填写 Base URL 与模型名。", parent=root)
                 set_llm_status(False, "缺少 Base URL 或模型名：未测试")
                 return
-            if not current_llm_key():
+            api_key = current_llm_key()
+            if not api_key:
                 messagebox.showwarning(APP_NAME, "需要 LLM_API_KEY（本地网关可填任意值，例如 sk-local）。",
                                        parent=root)
                 set_llm_status(False, "需要 LLM_API_KEY：未测试")
                 return
+            thinking = bool(llm_thinking_var.get())
             effort = EFFORT_VALUES.get(llm_effort_var.get(), "")
             set_llm_status(True, "正在测试（最长 60s）…")
 
@@ -6173,8 +6208,7 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
                 set_llm_status(ok, message)
                 refresh_state()
 
-            submit(lambda: test_llm(base_url, model, current_llm_key(),
-                                    bool(llm_thinking_var.get()), effort), done)
+            submit(lambda: test_llm(base_url, model, api_key, thinking, effort), done)
 
         def run_emb_test() -> None:
             """Same rule for embeddings: a missing key is reported instead of a failed call."""
@@ -6185,7 +6219,8 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
                 messagebox.showwarning(APP_NAME, "请先填写 Embedding 的地址与模型名。", parent=root)
                 emb_status.configure(text=t("✘ 缺少地址或模型名：未测试"), foreground=THEME["err"])
                 return
-            if not current_emb_key():
+            api_key = current_emb_key()
+            if not api_key:
                 messagebox.showwarning(APP_NAME, "需要 EMBEDDING_API_KEY。", parent=root)
                 emb_status.configure(text=t("✘ 需要 EMBEDDING_API_KEY：未测试"), foreground=THEME["err"])
                 return
@@ -6199,8 +6234,7 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
                                      foreground=THEME["ok"] if ok else THEME["warn"])
                 refresh_state()
 
-            submit(lambda: test_embedding(emb_base_var.get().strip(), emb_model_var.get().strip(),
-                                          current_emb_key(), dims),
+            submit(lambda: test_embedding(base_url, model, api_key, dims),
                    lambda ok, message, *rest: done(ok, message, rest[0] if rest else False))
 
         def set_pipe_status(ok: bool, text: str) -> None:
@@ -6413,6 +6447,7 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
                     "key_toggle_enabled": lambda name: str(
                         {"llm": llm_key_toggle, "emb": emb_key_toggle}[name].cget("state")) != "disabled",
                     "key_entry": lambda name: {"llm": llm_key_entry, "emb": emb_key_entry}[name],
+                    "key_toggle": lambda name: {"llm": llm_key_toggle, "emb": emb_key_toggle}[name],
                     "effective_key": lambda name: {"llm": current_llm_key(), "emb": current_emb_key()}[name],
                     "placeholder": lambda: KEY_MASK_PLACEHOLDER,
                     "env_updates": lambda: env_updates_for_save(),

@@ -126,7 +126,7 @@ def main_run() -> int:
                       "LLM_API_KEY" not in api["env_updates"](), str(api["env_updates"]()))
                 api["set_field"]("llm_key", placeholder)
 
-                # ---- 7. 敲键要整体替换占位符，不能拼成「星号 + 输入」----
+                # ---- 7. 敲键/删键/剪切/粘贴都要整体替换占位符，不能拼成「星号 + 输入」----
                 entry = api["key_entry"]("llm")
                 entry.focus_force()
                 api["root"].update_idletasks()
@@ -135,6 +135,66 @@ def main_run() -> int:
                 after = api["field"]("llm_key")
                 check("敲键后占位符被整体丢掉",
                       after == "a" and placeholder not in after, repr(after))
+
+                # BackSpace 必须整段清空占位符，不能只删掉 1 个星号留 39 个星号
+                api["set_field"]("llm_key", placeholder)
+                api["root"].update_idletasks()
+                entry.icursor("end")
+                entry.event_generate("<KeyPress>", keysym="BackSpace")
+                api["root"].update_idletasks()
+                after_bs = api["field"]("llm_key")
+                check("按 BackSpace 整段清空占位符", after_bs == "", repr(after_bs))
+
+                # Delete 同样必须整段清空占位符
+                api["set_field"]("llm_key", placeholder)
+                api["root"].update_idletasks()
+                entry.icursor(0)
+                entry.event_generate("<KeyPress>", keysym="Delete")
+                api["root"].update_idletasks()
+                after_del = api["field"]("llm_key")
+                check("按 Delete 整段清空占位符", after_del == "", repr(after_del))
+
+                # Cut 同样清空占位符，不留半截星号
+                api["set_field"]("llm_key", placeholder)
+                api["root"].update_idletasks()
+                entry.event_generate("<<Cut>>")
+                api["root"].update_idletasks()
+                after_cut = api["field"]("llm_key")
+                check("剪切占位符整段清空", after_cut == "", repr(after_cut))
+
+                # 占位符上直接粘贴：不能把 40 个星号拼在真 Key 前面
+                api["set_field"]("llm_key", placeholder)
+                api["root"].clipboard_clear()
+                api["root"].clipboard_append(TYPED_KEY)
+                api["root"].update()
+                entry.event_generate("<<Paste>>")
+                api["root"].update()
+                after_paste = api["field"]("llm_key")
+                check("占位符上直接粘贴不拼接星号",
+                      after_paste == TYPED_KEY and "*" not in after_paste, repr(after_paste))
+
+                # ---- 7b. 「显示」复选框不能被右侧提示语遮盖（LLM & Embedding）----
+                api["root"].update()
+                for sec in ("llm", "emb"):
+                    toggle = api["key_toggle"](sec)
+                    row_holder = toggle.master.master
+                    tx1 = toggle.winfo_rootx()
+                    ty1 = toggle.winfo_rooty()
+                    tx2 = tx1 + toggle.winfo_width()
+                    ty2 = ty1 + toggle.winfo_height()
+                    overlapped = []
+                    for sibling in row_holder.winfo_children():
+                        if sibling is toggle.master:
+                            continue
+                        sx1 = sibling.winfo_rootx()
+                        sy1 = sibling.winfo_rooty()
+                        sx2 = sx1 + sibling.winfo_width()
+                        sy2 = sy1 + sibling.winfo_height()
+                        if sx1 < tx2 and sx2 > tx1 and sy1 < ty2 and sy2 > ty1:
+                            overlapped.append(sibling.winfo_class())
+                    check(f"{sec} 「显示」按钮不被其它控件遮挡",
+                          toggle.winfo_width() > 10 and not overlapped,
+                          f"bbox=({tx1},{ty1},{tx2},{ty2}) overlapped={overlapped}")
 
                 # ---- 8. Key 不属于 config 草稿（只进 .env）----
                 check("Key 不算未保存改动", "key" not in api["draft"]()["llm"],
