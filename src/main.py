@@ -2203,7 +2203,7 @@ def test_llm(base_url: str, model: str, api_key: str = "",
 
 
 def run_reme_job(job: str, payload: dict | None = None, timeout: float = 900.0) -> tuple[bool, str]:
-    if not probe_health():
+    if not probe_health(MONITOR_PROBE_TIMEOUT):
         return False, "ReMe 未运行，请先启动服务"
     started = time.time()
     ok, data = http_json(f"http://127.0.0.1:2333/{job}", payload or {}, timeout=timeout)
@@ -2943,8 +2943,11 @@ def service_is_healthy() -> bool:
 
 
 def set_state(**values) -> None:
+    global _MONITOR_CONSECUTIVE_FAILURES
     with STATE_LOCK:
         STATE.update(values)
+        if values.get("healthy") is True or values.get("phase") in {"stopped", "starting", "stopping"}:
+            _MONITOR_CONSECUTIVE_FAILURES = 0
 
 
 # 启动就绪判定（1.2.26）。1.2.25 及以前单次探测只给 1.5s、总窗口 35s：ReMe 冷启动重建
@@ -2962,6 +2965,11 @@ START_PROBE_TIMEOUT = 3.0
 STOP_PROBE_TIMEOUT = 1.5
 # 超时后的「最后一搏」用更宽的预算：它决定要不要杀掉一个进程，比常规探测更该保守。
 CONFIRM_PROBE_TIMEOUT = 5.0
+# 稳态监控与运行期前置探测：ReMe 语料增长后单次 /health_check 可能超过 3 秒；放宽单次上限
+# （健康时仍按实际耗时立即返回）并要求进程存活状态下连续失败达阈值才判 error，避免托盘闪烁。
+MONITOR_PROBE_TIMEOUT = 10.0
+MONITOR_FAILURE_THRESHOLD = 3
+_MONITOR_CONSECUTIVE_FAILURES = 0
 # 探测依据按线程隔离：启动 worker 与监控线程并发探测时，失败日志不能互相串台。
 _PROBE_LOCAL = threading.local()
 
@@ -3006,7 +3014,7 @@ def probe_health(timeout: float = 3.0) -> bool:
     return status == 200 and bool(data.get("success")) and ("ReMe" in answer or bool(version))
 
 
-def service_up(timeout: float = 3.0) -> bool:
+def service_up(timeout: float = MONITOR_PROBE_TIMEOUT) -> bool:
     """ReMe 现在是否真的在跑 —— 直接探测，而不是读监控缓存。
 
     ``service_is_healthy()`` 返回的是监控线程缓存的状态（不阻塞托盘），在刚启动、
@@ -3030,13 +3038,32 @@ def matching_reme_processes() -> list[psutil.Process]:
 
 
 def refresh_service_state() -> None:
-    healthy = probe_health()
+    """刷新 ReMe 服务状态；进程仍在时对偶发超时做连续失败防抖，进程退出则立即切回停止。"""
+    global _MONITOR_CONSECUTIVE_FAILURES
+    healthy = probe_health(MONITOR_PROBE_TIMEOUT)
     processes = matching_reme_processes()
     pid = processes[0].pid if processes else None
-    phase = "running" if healthy else "stopped"
-    if processes and not healthy:
-        phase = "error"
-    set_state(phase=phase, healthy=healthy, pid=pid, managed=bool(SERVICE_PROCESS), message="")
+    transient_count = 0
+    with STATE_LOCK:
+        if healthy:
+            _MONITOR_CONSECUTIVE_FAILURES = 0
+            STATE.update(phase="running", healthy=True, pid=pid, managed=bool(SERVICE_PROCESS), message="")
+        elif not processes:
+            _MONITOR_CONSECUTIVE_FAILURES = 0
+            STATE.update(phase="stopped", healthy=False, pid=None, managed=bool(SERVICE_PROCESS), message="")
+        elif STATE.get("healthy"):
+            _MONITOR_CONSECUTIVE_FAILURES += 1
+            if _MONITOR_CONSECUTIVE_FAILURES < MONITOR_FAILURE_THRESHOLD:
+                transient_count = _MONITOR_CONSECUTIVE_FAILURES
+                STATE.update(phase="running", healthy=True, pid=pid, managed=bool(SERVICE_PROCESS), message="")
+            else:
+                STATE.update(phase="error", healthy=False, pid=pid, managed=bool(SERVICE_PROCESS), message="")
+        else:
+            _MONITOR_CONSECUTIVE_FAILURES = MONITOR_FAILURE_THRESHOLD
+            STATE.update(phase="error", healthy=False, pid=pid, managed=bool(SERVICE_PROCESS), message="")
+    if transient_count:
+        detail = last_probe_detail() or "no detail"
+        log(f"health probe transient failure ({transient_count}/{MONITOR_FAILURE_THRESHOLD}): {detail}")
 
 
 def wait_for_health(expected: bool, timeout: float, probe_timeout: float = START_PROBE_TIMEOUT) -> bool:
@@ -3218,7 +3245,7 @@ def switch_mode(mode: str) -> tuple[bool, str]:
     valid, detail = validate_install(mode)
     if not valid:
         return False, detail
-    was_running = probe_health()
+    was_running = probe_health(MONITOR_PROBE_TIMEOUT)
     if was_running:
         ok, stop_detail = stop_service()
         if not ok:
@@ -3313,7 +3340,7 @@ def start_tunnel(target: dict) -> tuple[bool, str]:
     key = target_key(target)
     if STOP_EVENT.is_set():
         return False, f"应用正在退出，已取消启动 {target['name']} 隧道"
-    if not probe_health():
+    if not probe_health(MONITOR_PROBE_TIMEOUT):
         return False, "ReMe 尚未运行"
     # 进入这里就是「希望它连着」；随后调用的 stop_tunnel 会清掉这个标记，所以要在这里先立起来。
     TUNNEL_WANTED[key] = True
@@ -7193,7 +7220,9 @@ def monitor_loop() -> None:
         refresh_tunnels()
         after = state_copy()
         if before.get("phase") != after.get("phase"):
-            log(f"state changed {before.get('phase')} -> {after.get('phase')}")
+            detail = last_probe_detail()
+            suffix = f" ({detail})" if detail and after.get("phase") == "error" else ""
+            log(f"state changed {before.get('phase')} -> {after.get('phase')}{suffix}")
         if TRAY_ICON is not None:
             icon_state = (bool(after["healthy"]), any(TUNNEL_STATE.values()))
             # 图标还没注册进外壳时改它没有意义：pystray 会发 NIM_MODIFY，而外壳里还没有

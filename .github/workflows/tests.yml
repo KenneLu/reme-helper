@@ -108,6 +108,10 @@ jobs:
       - name: Start readiness window (timeout re-check)
         run: python tests/test_start_health_window.py
 
+      # Steady-state monitor resilience: widened monitor timeout + consecutive-failure debounce.
+      - name: Steady-state monitor health debounce
+        run: python tests/test_monitor_health_debounce.py
+
       # 1.2.11 menu polish: Chinese/Latin spacing and the two bold default items.
       - name: Tray menu labels and default items
         run: python tests/test_tray_menu.py
