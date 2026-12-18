@@ -85,7 +85,7 @@ from PIL import Image, ImageDraw, ImageFont
 # 共享模板模块（来自 src/template/）：paths、log_kit、tray_kit、i18n、autostart、
 # update_helper、update_ui、temp_kit、tray_icons、tunnel_kit 均已接入使用；
 # 应用差异参数由 src/app_params.py 与 src/template/appconfig.py 维护。
-VERSION = "1.2.27"
+VERSION = "1.2.28"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DEFAULT_REME_ROOT = r"H:\Tools\ReMe"
 MODE_NAMES = {"minimal": "基础模式", "full": "全功能模式", "custom": "自定义模式"}

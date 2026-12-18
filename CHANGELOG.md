@@ -3,7 +3,9 @@
 本工具的开发记录（中文）。面向使用者的入口文档见 [中文 README](README.zh-CN.md) / [English README](README.md)；
 把客户端接入 ReMe 的步骤见 `docs/zh/setup.md`（也可在应用里「阅读接入文档」）。
 
-## Unreleased
+## 1.2.28
+
+- **稳态健康监控防抖**：放宽稳态健康探测超时至 10 秒，并对已在线态增加连续 3 次失败防抖（单次成功即清零、进程退出或显式停服立即切换状态），解决高负载下 `/health_check` 慢响应引起的托盘图标反复闪烁。
 
 - **明文密钥彻底禁入 `config.json` 与原子持久化**：`load_config()`、`commit_draft()`、`save_config()` 与出厂配置模板均剥离 `llm.api_key` / `embedding.api_key`（密钥仅存 `.env`）；设置页改用独立脏标记追踪密钥输入，保存后输入框重置回定长占位符；`save_config()` 改接 `template.config_kit.save_json_config` 实现带锁自动建父目录与同目录临时文件 `os.replace` 原子落盘，并在落盘前拦截任何明文 `api_key`。
 - **全功能模式遵循 MCP 暴露白名单**：`generate_full_config()` 读取并校验自定义 MCP 工具白名单后写入 `service.jobs`，与自定义模式保持一致。
