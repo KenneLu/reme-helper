@@ -15,6 +15,8 @@ jobs:
     # non-ASCII print before reporting anything.
     env:
       PYTHONUTF8: "1"
+      REME_HELPER_DATA_DIR: ${{ runner.temp }}\reme-helper-test-data
+      REME_HELPER_SCRATCH_DIR: ${{ runner.temp }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,93 +36,35 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Temp-dir gate self-check (temp_kit)
+      - name: Temp-dir check self-verification (temp_kit)
         run: python tests/temp_gate_selfcheck.py
 
-      - name: Temp-dir leak gate - baseline
+      - name: Temp-dir leak check - baseline
         run: python tests/temp_gate.py --save
 
-      # Each suite is its own step so a failure names the suite in the UI.
-      # tests/conftest.py puts src/ on sys.path; run them from the repo root.
-      - name: Unit tests and settings matrix
-        run: python tests/test_helper.py
+      # Run every tests/test_*.py file dynamically so newly added test files cannot be skipped.
+      - name: Run all test suites (tests/test_*.py)
+        shell: pwsh
+        run: |
+          $failed = @()
+          foreach ($f in (Get-ChildItem -Path tests -Filter 'test_*.py' | Sort-Object Name)) {
+            Write-Host "=== Running $($f.Name) ==="
+            python $f.FullName
+            if ($LASTEXITCODE -ne 0) {
+              $failed += $f.Name
+            }
+          }
+          if ($failed.Count -gt 0) {
+            Write-Error ("Failed suites: " + ($failed -join ', '))
+            exit 1
+          }
 
-      - name: Baseline snapshot
-        run: python tests/test_baseline.py
-
-      - name: i18n table and source coverage
-        run: python tests/test_i18n.py
-
-      - name: API key field
-        run: python tests/test_key_field.py
-
-      - name: Settings window UI test
-        run: python tests/test_settings_ui.py
-
-      - name: Theme consistency
-        run: python tests/test_theme_ui.py
-
-      - name: English mode scan
-        run: python tests/test_en_mode.py
-
-      - name: Console lifecycle
-        run: python tests/test_console_lifecycle.py
-
-      # The update-chain gate was reachable ONLY from scripts/build.bat, i.e. only from the
-      # tag-triggered release workflow - so a fix to the gate itself could not be verified
-      # without cutting a release. It needs no ASR model and no network, so run it here too.
-      # (Same gap, same fix, as local-speak2text's gates 2d-2i.)
-      - name: Update chain (real rendered bat)
-        run: python tests/test_update_bat.py
-
-      # 1.2.18: template-owned local OTA acceptance - package-root resolution plus the
-      # REAL download_and_prepare() + rendered bat replacement chain (no network, no app).
+      # Template-owned local OTA acceptance: package-root resolution plus the real
+      # download_and_prepare() and rendered updater replacement chain (offline).
       - name: Local OTA acceptance (template ota_test)
         run: python src/template/ota_test/run_local_ota_test.py --app-id reme-helper
 
-      # 0.4.2.3 job-table adaptation: the five added jobs, the codex_app_server
-      # component, mode-aware removals and the structural-equivalence fixture.
-      - name: Expose job table (0.4.2.3 adaptation)
-        run: python tests/test_expose_jobs.py
-
-      # 0.4.2.3 structural equivalence + credential guarding + allowlist rules
-      # (runs against the pinned upstream snapshot fixture).
-      - name: Config structure and credentials (0.4.2.3 adaptation)
-        run: python tests/test_config_structure.py
-
-      # ui_call timeout contract: the modal download dialog must stay unbounded
-      # (default timeout=None); non-user-paced calls (console_*/quit) must pass an
-      # explicit timeout so build gates / quit fail-open cannot hang forever.
-      - name: ui_call timeout contract
-        run: python tests/test_ui_call.py
-
-      # Startup hotfix: a blocked/locked log path must not crash module import.
-      - name: Log init fail-open
-        run: python tests/test_log_failopen.py
-
-      # Startup guard: tray creation can be denied in restricted sessions; retry and
-      # surface a readable message instead of a traceback (and never NameError).
-      - name: Startup guard (tray fail-open)
-        run: python tests/test_startup_guard.py
-
-      # 1.2.26 start readiness: a 1.5s probe + no re-check killed a healthy service.
-      # Locks the widened probe, the timeout re-check, the abort path and the stop budget.
-      - name: Start readiness window (timeout re-check)
-        run: python tests/test_start_health_window.py
-
-      # Steady-state monitor resilience: widened monitor timeout + consecutive-failure debounce.
-      - name: Steady-state monitor health debounce
-        run: python tests/test_monitor_health_debounce.py
-
-      # 1.2.11 menu polish: Chinese/Latin spacing and the two bold default items.
-      - name: Tray menu labels and default items
-        run: python tests/test_tray_menu.py
-
-      # 1.2.14 duplicate launch: second instance writes show.request, never a modal.
-      - name: Duplicate launch (show request)
-        run: python tests/test_single_instance.py
-
-      - name: Temp-dir leak gate - check (new entries = 0)
+      - name: Temp-dir leak check - verify (new entries = 0)
         run: python tests/temp_gate.py
 
       - name: Release config template carries no local data

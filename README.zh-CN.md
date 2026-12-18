@@ -83,8 +83,8 @@ Skill 只从一个位置读取。把 skill 装到 `~/.agents/skills/<名字>/`�
 应用写出的东西全部在 `%LOCALAPPDATA%\reme-helper\` 下，不在你解压出来的那个目录里：
 
 ```text
-config.json    窗口写出来的设置
-log/           应用自己的日志，1MB 滚动、保留 3 份备份
+config.json    窗口写出来的设置（API Key 仅存在 ReMe 的 .env 中）
+logs/          应用自己的日志，1MB 滚动、保留 3 份备份
 _backup/       原地更新时留下的上一个版本
 ```
 
@@ -93,7 +93,7 @@ _backup/       原地更新时留下的上一个版本
 
 ## 故障排查
 
-- **进程在运行，但托盘图标暂时没有出现**：Windows Explorer 偶尔会延迟清理旧图标。助手会在后台自动重试约 5 分钟；前三次重试仍失败时会显示说明对话框。日志位于 `%LOCALAPPDATA%\reme-helper\log\reme-helper.log`，可搜索 `tray: registration`。
+- **进程在运行，但托盘图标暂时没有出现**：Windows Explorer 偶尔会延迟清理旧图标。助手会在后台自动重试约 5 分钟；前三次重试仍失败时会显示说明对话框。日志位于 `%LOCALAPPDATA%\reme-helper\logs\reme-helper.log`，可搜索 `tray: registration`。
 - **需要无界面退出**：运行 `reme-helper.exe --quit`。它与托盘菜单的“退出”走同一套清理路径。
 - **更新后需要回退**：上一版保存在 `%LOCALAPPDATA%\reme-helper\_backup`；退出当前实例后即可恢复。
 
@@ -101,32 +101,15 @@ _backup/       原地更新时留下的上一个版本
 
 ```bat
 build.bat          :: 测试 + 图标 + 打包 + 校验，然后启动新版本
-build.bat release  :: 同上，另加打包版 --release 门禁
+build.bat release  :: 同上，另加打包版 --release 验收检查
 build.bat norun    :: 只构建，不启动
 release.bat        :: 打 v<版本> 标签并推送，由 CI 产出 zip
 ```
 
-`src/` 是应用源码，`tests/` 是测试脚本（全部作为构建门禁运行），`scripts/` 是构建脚本与发布配置生成器，`docs/` 是应用运行时读取的文档。
-版本号只写在 `src/main.py` 的 `VERSION` 里（当前 `1.2.27`）——应用、发布目录名、git 标签都从它来；**推一个 `v*` 标签就是发布**。
-历次改动见 [CHANGELOG.md](CHANGELOG.md)。
+`src/` 存放应用源码，`tests/` 存放测试脚本（构建与 CI 均自动运行全部 `tests/test_*.py`），`scripts/` 存放构建脚本与发布配置生成器，`docs/` 存放应用运行时读取的文档。
+版本号统一维护在 `src/main.py` 的 `VERSION` 中（当前 `1.2.27`），发布目录名与 git 标签均由此生成；推送 `v*` 标签后由 CI 从干净检出构建正式发布包。历次改动见 [CHANGELOG.md](CHANGELOG.md)。
 
-**本地构建**：运行检测闸（工程·运行检测串，已精化）**只在"构建目标目录 == 运行实例所在目录"时拒绝**；
-构建到**另一个**版本目录是允许的。当前 `VERSION` 为 `1.2.27`；冻结的 `1.2.23` 构建已产出并安装（用于现场替换），0.4.2.3 适配已在 Wave 3.1 本地构建并整包部署；
-release 目录是本地产物、不入库。正式发布物仍由 CI 从干净检出构建，所以仓库里没有 release 目录
-是预期状态，不是产物丢失。
-
-**已知缺口（不是"允许的差异"）**：模板已有 `autostart` 1.1.1 / `icons` 2.0.0 /
-`update_helper` 1.0.1，reme 未采纳（内联在 `src/main.py`）；`service_link` 已整文件夹采纳但
-**未接线**。**"没有功能"是必须补齐的缺口，不是可以容忍的冲突；排期不等于许可。**
-`src/template/` 是钉住 `diy-tool-kit` 的 git submodule 借条（家族模块只有一份来源；
-全新 clone 需 `git clone --recurse-submodules`）；工具差异参数住在工具自持的参数卡
-`src/app_params.py`——含 kit 不覆盖的专有键 `SUPPORTED_REME_VERSION`。**本助手适配的 ReMe 版本为
-`0.4.2.3`**（完整适配档：45 个 job 的表形态，含 `session_read`/`session_status`/`session_append`、
-`job_status`、`dashscope_search`；新增 `codex_app_server` 组件与 codex 认证迁移；
-`agent_wrapper.codex` 新增 `app_server`/`effort`；agentscope 依赖 pin）；0.4.2.3 已于 2026-11-17
-发布并完成评估——job 表相对 0.4.2.1 由 40 增至 45（上述 5 项均在 0.4.2.2 引入），据此同步了
-EXPOSE 白名单、removals、凭据与结构等价测试。源码 `VERSION` 为 `1.2.27`；0.4.2.3 适配已在 Wave 3.1 本地构建并整包部署；构建在打包前把 `tests/` 下的测试文件全部作为门禁跑一遍。工程·运行检测串 闸门仍拒绝在常驻实例运行时构建；推 `v*` 标签后仍由
-`release.yml` 从干净检出构建发布物。
+**共享模板与 ReMe 适配**：`src/template/` 是指向共享工具模板的 git submodule（已接入 `paths`、`log_kit`、`tray_kit`、`i18n`、`autostart`、`update_helper`、`update_ui`、`temp_kit`、`tray_icons`、`tunnel_kit`），全新克隆仓库需使用 `git clone --recurse-submodules`。工具专有参数集中在 `src/app_params.py` 中，当前适配的 ReMe 版本为 `0.4.2.3`（覆盖 45 项 job 表、`codex_app_server` 组件、`agent_wrapper.codex` 扩展与 `agentscope` 依赖版本）。本地构建会在目标目录与正在运行的实例目录重合时中止以防覆盖；`release/` 目录属于本地构建产物，不提交入库。
 
 ## 许可证
 

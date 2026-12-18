@@ -10,9 +10,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import conftest  # noqa: E402, F401  (sets sys.path and isolates data/scratch dirs)
 from _cleanup import scratch  # noqa: E402  (temp_kit 薄封装)
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import main  # noqa: E402
 

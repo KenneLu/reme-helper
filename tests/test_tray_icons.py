@@ -4,7 +4,7 @@
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import conftest  # noqa: E402, F401  (sets sys.path and isolates data/scratch dirs)
 
 from template.tray_icons import tray_icons  # noqa: E402
 from template.appconfig import ICON_STATE_ARTISTS  # noqa: E402

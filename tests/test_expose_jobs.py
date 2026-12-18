@@ -16,8 +16,10 @@
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import yaml
 
+import conftest  # noqa: E402, F401  (sets sys.path and isolates data/scratch dirs)
+from _cleanup import scratch  # noqa: E402
 import main  # noqa: E402
 
 FAILS = []
@@ -112,6 +114,56 @@ try:
     custom_llm = main.custom_job_removals("custom", {"auto_memory": True})
     check("removals: custom with LLM keeps session_*",
           not ({"session_read", "session_status", "session_append"} & custom_llm), custom_llm)
+
+    # ---------- ④ 全功能模式（generate_full_config）必须尊重 MCP 暴露白名单 ----------
+    _saved_official_cfg = main.official_default_config
+    _saved_read_env = main.read_env_values
+    _saved_expose = main.deep_copy(main.CFG.get("expose", {}))
+    _fake_full_default = {
+        "jobs": {
+            "health_check": {"backend": "base"},
+            "status": {"backend": "base"},
+            "read": {"backend": "base"},
+            "search": {"backend": "base"},
+            "delete": {"backend": "base"},
+            "proactive_refresh": {"backend": "base", "enable_serve": False},
+            "dream_cron": {"backend": "cron", "cron": "0 23 * * *"},
+            "auto_dream": {"backend": "base", "steps": []},
+        },
+        "components": {
+            "as_llm": {"default": {"backend": "openai", "parameters": {}, "credential": {}}},
+        },
+    }
+    main.official_jobs = lambda: dict(_fake_full_default["jobs"])
+    main.official_default_config = lambda: main.deep_copy(_fake_full_default)
+    main.read_env_values = lambda: {"LLM_BACKEND": "openai", "LLM_API_KEY": "sk-test"}
+    try:
+        with scratch("reme-full-expose-") as tmpdir:
+            out_custom = Path(tmpdir) / "app-full-custom.yaml"
+            main.CFG["expose"] = {
+                "custom": True,
+                "jobs": ["health_check", "status", "read", "proactive_refresh", "nonexistent_job"],
+            }
+            main.generate_full_config(out_custom)
+            data_custom = yaml.safe_load(out_custom.read_text(encoding="utf-8"))
+            check("full mode custom expose writes validated service.jobs",
+                  data_custom["service"].get("jobs") == ["health_check", "status", "read"],
+                  data_custom["service"].get("jobs"))
+            check("full mode custom expose omits unchosen/unservable jobs",
+                  "delete" not in data_custom["service"].get("jobs", [])
+                  and "proactive_refresh" not in data_custom["service"].get("jobs", []),
+                  data_custom["service"].get("jobs"))
+
+            out_official = Path(tmpdir) / "app-full-official.yaml"
+            main.CFG["expose"] = {"custom": False, "jobs": ["health_check"]}
+            main.generate_full_config(out_official)
+            data_official = yaml.safe_load(out_official.read_text(encoding="utf-8"))
+            check("full mode official expose omits service.jobs (all open)",
+                  "jobs" not in data_official["service"], data_official["service"])
+    finally:
+        main.official_default_config = _saved_official_cfg
+        main.read_env_values = _saved_read_env
+        main.CFG["expose"] = _saved_expose
 finally:
     main.official_jobs = _saved_official
 

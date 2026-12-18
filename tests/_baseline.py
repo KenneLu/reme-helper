@@ -4,7 +4,7 @@ r"""测试共用基线：让测试脚本不依赖本机 config.json 的当前内
 开发机上那份是会被改过的活配置；而导入 `main` 就会把它读进来。不少断言把出厂预设
 当作基线——"回到基线"应当不可用、草稿与预设的折叠判定、公共参数与 PRESET_LLM /
 PRESET_EMBEDDING / PRESET_PIPELINE 的比较——本机配置一旦带着改过的 llm 参数
-（例如 thinking_enable=true、reasoning_effort=max），构建就会挂在门禁上。
+（例如 thinking_enable=true、reasoning_effort=max），构建校验就会失败。
 
 凡是要在生成器或设置窗口上做断言的测试脚本，请在最前面调用 pin_clean_baseline()。
 """

@@ -3,6 +3,14 @@
 本工具的开发记录（中文）。面向使用者的入口文档见 [中文 README](README.zh-CN.md) / [English README](README.md)；
 把客户端接入 ReMe 的步骤见 `docs/zh/setup.md`（也可在应用里「阅读接入文档」）。
 
+## Unreleased
+
+- **明文密钥彻底禁入 `config.json` 与原子持久化**：`load_config()`、`commit_draft()`、`save_config()` 与出厂配置模板均剥离 `llm.api_key` / `embedding.api_key`（密钥仅存 `.env`）；设置页改用独立脏标记追踪密钥输入，保存后输入框重置回定长占位符；`save_config()` 改为带锁自动建父目录与同目录临时文件 `os.replace` 原子落盘。
+- **全功能模式遵循 MCP 暴露白名单**：`generate_full_config()` 读取并校验自定义 MCP 工具白名单后写入 `service.jobs`，与自定义模式保持一致。
+- **在线更新入口安全加固**：托盘菜单项、`run_helper_update()` 与 `--helper-update` 均校验打包态（源码态拒绝覆盖）；增加防重入锁、将缺失版本号时的更新检查迁出托盘回调线程，并在无托盘句柄选择立即更新时主动退出释放文件占用。
+- **退出确认框防超时擅自退出**：取消退出确认模态对话框的 60 秒固定超时、迁出托盘回调线程并防重复点击；`start_ui_thread()` 统一等待就绪事件，`ui_call()` 在 UI 线程不可用时快速失败触发无损放行。
+- **构建、CI、测试隔离与日志迁移**：修复 `scripts/build.bat` 测试失败未中止打包、清理退出后测试隔离环境变量、补充运行实例守卫与本地 OTA 校验、清理冻结 `--make-icon` 重复产物、去硬编码路径与全路径 PowerShell；CI 改为动态全跑 `tests/test_*.py` 并注入隔离目录；`seed_config()` 补调 `migrate_log_dir()` 自动迁移旧 `log\` 目录；移除过时文档并校准 README。
+
 ## 1.2.27
 
 - **修复设置页 API Key 输入框占位符残留与「显示」按钮被遮盖（VERSION 1.2.26 → 1.2.27）**（2026-11-30）：① `install_key_field` 此前只在可打印按键与严格 40 个 `*` 占位符上粘贴时清空占位符，`BackSpace` / `Delete` / `<<Cut>>` 未拦截——按一下退格只会删掉 1 个 `*`，余下 39 个 `*` 与后续粘贴的新 Key 拼在一起导致测试连接报 401；现改为在占位符状态下按 `BackSpace` / `Delete` / `<<Cut>>` 整段清空，且获焦时全选占位符；② LLM 与 Embedding 的「显示」复选框此前与右侧提示语同占 `column=2`，被 `inline_hint` 完全遮盖导致无法查看实际输入内容；现将输入框与「显示」复选框放入同一行子容器（`column=1`），提示语仍在 `column=2`，不再重叠；③ `refresh_models` / `run_test` / `run_emb_test` 改为在主线程先捕获 `base_url` / `model` / `api_key` / `thinking` 再提交后台线程，避免跨线程读取 Tk 变量。回归：`tests/test_key_field.py` 补齐 `BackSpace` / `Delete` / `<<Cut>>` / `<<Paste>>` 清占位符及 LLM/Embedding「显示」按钮无遮挡几何断言（40/40 通过），全量测试套件通过。

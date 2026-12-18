@@ -890,5 +890,7 @@
  "the_log_directory_is_also_not_writable_possibly": "The log directory is also not writable (possibly started in a restricted environment); no log file was written this time.",
  "details_copy_and_send_to_the_maintainer": "Details (copy and send to the maintainer):",
  "reme_helper_startup_failed": "ReMe Helper - Startup Failed",
-  "already_running_2": "ReMe Helper is already running"
+  "already_running_2": "ReMe Helper is already running",
+  "source_mode_update_disabled": "Online self-update is disabled when running from source; use the packaged exe or update the repository manually",
+  "helper_update_already_running": "An update download is already in progress"
 }

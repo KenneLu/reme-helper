@@ -54,8 +54,8 @@ class _StopBeforeTray(Exception):
 M.acquire_single_instance = lambda *a, **k: _mark("instance-guard")
 M.warn_duplicate_instance = lambda: None
 M.hold_exe_delete_guard = lambda **k: _mark("exe-guard")
-M.sync_autostart_path = lambda: None
-M.sweep_stale_update_dirs = lambda: None
+M.autostart.migrate_autostart = lambda **k: None
+M.update_helper.sweep_stale_update_dirs = lambda **k: None
 M.refresh_service_state = lambda: None
 M.seed_tunnels_wanted = lambda: None
 M.install_tray_identity = lambda: None

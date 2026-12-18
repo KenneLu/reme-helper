@@ -17,11 +17,8 @@ setlocal EnableExtensions
 cd /d "%~dp0.."
 
 rem Build and test instances must never share the resident tray data
-rem root (config / log / quit.request). Redirect the whole data root to a temp
-rem folder so a build can never disturb or be disturbed by the running app.
-rem 数据根钉在仓库内 build\ 下（与另外 3 个工具一致）——不放 %TEMP% 根：
-rem %TEMP% 会被系统/四层清理，构建数据根放那里可能被清掉；且测试数据与构建产物
-rem 同处，便于一次性清理。（门禁已收窄到 %TEMP%\<APP_ID>\，不再扫 %TEMP% 根。）
+rem root (config / log / quit.request). Pin it under build\ inside the
+rem repository so cleanup is atomic and the running user environment is untouched.
 set "REME_HELPER_DATA_DIR=%CD%\build\test-data"
 
 set RUN_AFTER=1
@@ -41,26 +38,30 @@ for %%a in (%BUILD_ARGS%) do (
 :args_done
 
 rem ---------------------------------------------------------------------------
-rem IDENT line (evidence-live-read, team-wide 2026-09-19): evidence must carry its own revision.
-rem Everything below goes into a log people paste into chat, and without this line a log
-rem cannot say WHEN it was taken - "it is wrong" and "it was taken before your fix" are
-rem indistinguishable, and the two need opposite responses. Prints first, before anything
-rem can fail, and degrades instead of aborting when git or PowerShell is unavailable.
+rem IDENT line: record git revision, dirty status, and src\main.py SHA-256 up front.
+rem Degrades cleanly when git or PowerShell is unavailable.
 rem ---------------------------------------------------------------------------
 set "IDENT_REV=(no git)"
 for /f "usebackq delims=" %%r in (`git -C "%CD%" rev-parse --short HEAD 2^>nul`) do set "IDENT_REV=%%r"
 set "IDENT_DIRTY=no"
 for /f "usebackq delims=" %%s in (`git -C "%CD%" status --porcelain 2^>nul`) do set "IDENT_DIRTY=yes"
 set "IDENT_SHA=?"
-for /f "usebackq delims=" %%h in (`powershell -NoProfile -Command "(Get-FileHash -Algorithm SHA256 src\main.py).Hash" 2^>nul`) do set "IDENT_SHA=%%h"
+for /f "usebackq delims=" %%h in (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -Command "(Get-FileHash -Algorithm SHA256 src\main.py).Hash" 2^>nul`) do set "IDENT_SHA=%%h"
 echo [IDENT] rev=%IDENT_REV% dirty=%IDENT_DIRTY% src\main.py sha256=%IDENT_SHA%
 
-rem Interpreter: fixed local path first, otherwise fall back to PATH python
-set PY=H:\Tools\Python\Python313\python.exe
-if not exist "%PY%" set PY=python
+rem Interpreter: honor PYTHON_EXE when set, otherwise probe PATH python and py -3.
+set "PY=%PYTHON_EXE%"
+if defined PY if not exist "%PY%" set "PY="
+if not defined PY (
+  python -c "import sys" >nul 2>nul && set "PY=python"
+)
+if not defined PY (
+  for /f "usebackq delims=" %%p in (`py -3 -c "import sys; print(sys.executable)" 2^>nul`) do set "PY=%%p"
+)
+if not defined PY set "PY=python"
 "%PY%" -c "import sys" >nul 2>nul
 if errorlevel 1 (
-  echo [ERROR] Python not found. Set PY=... at the top of build.bat.
+  echo [ERROR] Python not found. Set PYTHON_EXE or add python to PATH.
   if not defined NOPAUSE pause
   call :drop_data_dir
   exit /b 1
@@ -93,8 +94,7 @@ set STAGING=%BUILD_CACHE%\dist
 set WRK=%BUILD_CACHE%\work
 set SPEC=%BUILD_CACHE%\spec
 set VENV=%BUILD_CACHE%\venv
-rem 必须用绝对路径：PyInstaller 的 --version-file / --add-data 在 --specpath 存在时
-rem 按 spec 目录解析相对路径，否则会被拼成 .cache\spec\.cache\version_info.txt（实测）。
+rem Must be an absolute path: PyInstaller resolves --version-file relative to --specpath.
 set VERSION_INFO=%CD%\%BUILD_CACHE%\version_info.txt
 
 echo [VERSION] %VERSION%  release: %RELEASE_DIR%
@@ -123,7 +123,7 @@ rem branch below is no longer belt-and-braces, it is load-bearing.
 rem The same guard must precede any manual rm/rmdir of a release dir.
 rem ---------------------------------------------------------------------------
 set "RUNNING_EXE="
-for /f "usebackq delims=" %%p in (`powershell -NoProfile -Command "(Get-Process -Name %APPNAME% -ErrorAction SilentlyContinue).Path | Select-Object -First 1"`) do set "RUNNING_EXE=%%p"
+for /f "usebackq delims=" %%p in (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -Command "(Get-Process -Name %APPNAME% -ErrorAction SilentlyContinue).Path | Select-Object -First 1"`) do set "RUNNING_EXE=%%p"
 set "RUNNING_DIR="
 rem goto-based on purpose: with no %APPNAME%.exe running the probe above yields nothing,
 rem and the one-liner form used here before -
@@ -192,20 +192,21 @@ goto :sync_done
 :sync_fail
 echo [ERROR] template drift detected. See my-diy-tool-template/sync_check.py output above.
 if not defined NOPAUSE pause
+call :drop_data_dir
 exit /b 1
 :sync_done
 
-rem 门禁自证（放最前）：自证内部会 gate_save 覆盖基线、且会建注入目录。
-rem 放测试前跑完并回滚——注入目录不污染基线，也不掩测试期的泄漏。
+rem Temp leak check self-verification runs first and rolls back its injected fixture
+rem before saving the real test-run baseline.
 "%PY%" tests\temp_gate_selfcheck.py
 if errorlevel 1 (
-  echo [ERROR] gate self-check failed.
+  echo [ERROR] temp check self-verification failed.
   if not defined NOPAUSE pause
   call :drop_data_dir
   exit /b 1
 )
-rem 临时目录泄漏门禁（temp_kit）：跑测试前后扫 %TEMP%\<APP_ID>\（收窄：只认工具目录本身），本次新增 = 0。
-rem 失败路径也跑门禁：测试失败走 :test_failed（里面先跑门禁再退）。
+rem Temp-dir leak check: snapshot entries before tests and verify zero new entries after.
+rem Failed tests route through :test_failed so the leak check still runs before exiting.
 "%PY%" tests\temp_gate.py --save
 if errorlevel 1 (
   echo [ERROR] temp baseline failed.
@@ -214,8 +215,7 @@ if errorlevel 1 (
   exit /b 1
 )
 echo [TEST] tests suite (glob tests\test_*.py) ...
-rem 点名清单会漏掉新增测试（实测 20 个文件、点名只 18 个）——改 glob，否证 5 收口。
-rem 各测试的日志写在 log\tests\（见 tests/conftest.py 的 TOOL）。
+rem Glob all tests\test_*.py so newly added suites are always executed automatically.
 set "TEST_LOGS=log\tests"
 set "TESTFAIL=0"
 for %%t in (tests\test_*.py) do (
@@ -225,14 +225,19 @@ for %%t in (tests\test_*.py) do (
     set "TESTFAIL=1"
   )
 )
-if not "%TESTFAIL%"=="0" (
-  call :test_failed
+if not "%TESTFAIL%"=="0" goto :test_failed
+
+echo [TEST] local OTA acceptance (template ota_test) ...
+"%PY%" src\template\ota_test\run_local_ota_test.py --app-id %APPNAME%
+if errorlevel 1 (
+  echo [ERROR] local OTA acceptance test failed.
+  goto :test_failed
 )
 
-rem 门禁收口：与测试段之前的基线比对（测试失败也已由 :test_failed 跑过门禁）。
+rem Verify temp-dir leak check against the pre-test baseline.
 "%PY%" tests\temp_gate.py
 if errorlevel 1 (
-  echo [ERROR] temp-dir leak: %TEMP%\%APPNAME%\ gained NEW entries during the tests.
+  echo [ERROR] temp-dir leak: scratch root gained NEW entries during the tests.
   if not defined NOPAUSE pause
   call :drop_data_dir
   exit /b 1
@@ -440,6 +445,12 @@ if errorlevel 1 (
   call :drop_data_dir
   exit /b 1
 )
+rem Remove duplicate icon artifacts dropped into %RELEASE_DIR% root by the frozen --make-icon check
+rem (canonical icon assets already reside under %RELEASE_DIR%\_internal\).
+if exist "%RELEASE_DIR%\%APPNAME%.ico" del /q "%RELEASE_DIR%\%APPNAME%.ico"
+if exist "%RELEASE_DIR%\%APPNAME%-taskbar.ico" del /q "%RELEASE_DIR%\%APPNAME%-taskbar.ico"
+if exist "%RELEASE_DIR%\resources\icons" rmdir /s /q "%RELEASE_DIR%\resources\icons"
+if exist "%RELEASE_DIR%\resources" rmdir "%RELEASE_DIR%\resources" 2>nul
 echo.
 
 rem The release gate: goto-based on purpose. Nested if-blocks plus errorlevel
@@ -467,44 +478,26 @@ if exist "%RELEASE_DIR%\log" (
 )
 
 call :drop_data_dir
+if defined DROP_DATA_FAILED (
+  echo [ERROR] Isolated build test directories could not be removed.
+  if not defined NOPAUSE pause
+  exit /b 1
+)
 
 echo [DONE] release: %FROZEN_EXE%
-rem The launched app INHERITS REME_HELPER_DATA_DIR and recreates it the moment it
-rem writes a log line, so the drop above is not enough. Wait, then drop again:
-rem   * app exited by itself - a second instance bows out with "already running"
-rem     within about six seconds - so the directory is gone and nothing is left;
-rem   * app still up - nobody else was running - rmdir fails and that directory
-rem     now belongs to the running app, not to the build. Deleting it underneath
-rem     a live instance would be worse than leaving it.
-rem The wait below is a REAL sleep, not `ping -n 9`: ping's "one second" only holds
-rem while loopback ICMP answers, and where it is dropped every packet waits out the
-rem timeout - measured 9.0s per tick instead of 1s (no-ping-as-sleep). `timeout`/`choice` are
-rem not alternatives: they need a console this build may not have. Absolute path
-rem for the same PATH reason as everywhere else in this file.
+rem Clear test isolation overrides before launching the built exe so the launched
+rem app uses the normal user data directory rather than build\test-data or release\config.json.
+set "REME_HELPER_CONFIG="
+set "REME_HELPER_DATA_DIR="
 if defined RUN_AFTER (
   echo [RUN] starting %APPNAME%.exe ...
   start "" "%FROZEN_EXE%"
-  %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -Command "Start-Sleep -Milliseconds 8000"
-  call :drop_data_dir
-  if exist "%REME_HELPER_DATA_DIR%" echo [INFO] %APPNAME%.exe is still running - the data dir belongs to it now.
-  rem Explained above, so do not let the subroutine's WARN turn the build red: here a
-  rem survivor is the documented, intended outcome.
-  set "DROP_DATA_FAILED="
-)
-rem With no launched instance nothing can legitimately hold this directory open, so a
-rem survivor is a real leftover - red, not a warning (harness rule: after a run, zero
-rem family-signature temp dirs, empty ones included).
-if not defined RUN_AFTER if defined DROP_DATA_FAILED (
-  echo [ERROR] %REME_HELPER_DATA_DIR% could not be removed - leftover temp dir.
-  if not defined NOPAUSE pause
-  exit /b 1
 )
 if not defined NOPAUSE pause
 exit /b 0
 
 rem ---------------------------------------------------------------------------
-rem test_failed: 测试失败统一收口——**先跑门禁**（失败路径也要检查泄漏），再退。
-rem 没有这条，测试一失败就 exit，泄漏证据跟着失败一起被跳过（同 dsh-helper 的 N1）。
+rem test_failed: run the temp-dir leak check even on test failure, then clean up and fail.
 rem ---------------------------------------------------------------------------
 :test_failed
 set "TESTFAIL=1"
@@ -515,30 +508,18 @@ call :drop_data_dir
 exit /b 1
 
 rem ---------------------------------------------------------------------------
-rem drop_data_dir: remove the isolated data root this build created.
-rem
-rem The build pins REME_HELPER_DATA_DIR (see the top of this file) so the suites
-rem and the frozen self-checks cannot read or write the user's real
-rem %LOCALAPPDATA%. Nothing ever removed it, so every build left a folder behind
-rem in %TEMP% - a leak by the harness rule (after a run: zero family-signature
-rem temp dirs, empty ones included). Called on the way out of every exit path.
+rem drop_data_dir: remove only the isolated data directory created by this script.
 rem ---------------------------------------------------------------------------
 :drop_data_dir
-rem Read back AFTER deleting. The old body was `rmdir /s /q ... 2>nul` with no check at
-rem all, so "the directory survived" and "the directory was removed" produced the same
-rem output: nothing. That is the exact gap mkdtemp-owned-prefix names - cleanup that ran vs cleanup that
-rem succeeded - and this root sits in %TEMP%, where a survivor stays forever.
-rem Not fatal inside this subroutine on purpose: in the RUN_AFTER flow the launched app
-rem owns the directory by design (it inherits the env var and rewrites its log), and the
-rem caller states that. Every other path reports it.
-if not exist "%REME_HELPER_DATA_DIR%" goto drop_data_dir_clean
-rmdir /s /q "%REME_HELPER_DATA_DIR%" 2>nul
-if not exist "%REME_HELPER_DATA_DIR%" goto drop_data_dir_clean
-echo [WARN] %REME_HELPER_DATA_DIR% survived the delete (open handle or a live instance?).
-set "DROP_DATA_FAILED=1"
-goto :eof
-:drop_data_dir_clean
 set "DROP_DATA_FAILED="
+set "BUILD_TEST_DATA=%CD%\build\test-data"
+if not exist "%BUILD_TEST_DATA%" goto :drop_data_dir_parent
+rmdir /s /q "%BUILD_TEST_DATA%" 2>nul
+if not exist "%BUILD_TEST_DATA%" goto :drop_data_dir_parent
+echo [WARN] %BUILD_TEST_DATA% survived the delete - open handle or live instance.
+set "DROP_DATA_FAILED=1"
+:drop_data_dir_parent
+if exist "%CD%\build" rmdir "%CD%\build" 2>nul
 goto :eof
 
 rem ---------------------------------------------------------------------------
@@ -578,13 +559,26 @@ rem ---------------------------------------------------------------------------
 :clean
 if exist "%BUILD_CACHE%" rmdir /s /q "%BUILD_CACHE%"
 echo [CLEAN] removed %BUILD_CACHE%
-if defined FORCE_CLEAN (
-  if exist release rmdir /s /q release
-  echo [CLEAN] removed release
-) else (
+if not defined FORCE_CLEAN (
   echo [CLEAN] kept release - add --force to delete built releases too
+  goto :clean_logs
 )
+set "CLEAN_RUNNING_EXE="
+for /f "usebackq delims=" %%p in (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -Command "(Get-Process -Name %APPNAME% -ErrorAction SilentlyContinue).Path | Select-Object -First 1"`) do set "CLEAN_RUNNING_EXE=%%p"
+if not defined CLEAN_RUNNING_EXE goto :clean_release_ok
+echo "%CLEAN_RUNNING_EXE%" | %SystemRoot%\System32\findstr.exe /i /c:"%CD%\release\" >nul
+if not errorlevel 1 (
+  echo [ERROR] A %APPNAME% instance is running from release\ - exit it before running clean --force.
+  if not defined NOPAUSE pause
+  call :drop_data_dir
+  exit /b 1
+)
+:clean_release_ok
+if exist release rmdir /s /q release
+echo [CLEAN] removed release
+:clean_logs
 for %%f in (smoke.log ui-check.log release.log i18n_review.md lang-audit.log) do if exist %%f del /q %%f
+call :drop_data_dir
 if not defined NOPAUSE pause
 exit /b 0
 

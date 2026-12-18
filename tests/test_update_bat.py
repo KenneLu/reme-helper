@@ -286,7 +286,7 @@ def _static_checks() -> None:
     # （target/exe 字面由 build_apply_script 渲染，静态块传 r"C:\i" 与 probe.vbs）
     stage_bad_at = _idx(lambda l: "goto stage_bad" in l or "goto stage_invalid" in l)
     first_copy = _idx(lambda l: "Robocopy.exe" in l and "%STAGE%" in l)
-    exe_check = _idx(lambda l: l.strip().startswith('if not exist "C:\i\probe.vbs"')
+    exe_check = _idx(lambda l: l.strip().startswith(r'if not exist "C:\i\probe.vbs"')
                      or l.strip().startswith('if not exist "%INSTALL%'))
     rotate = _idx(lambda l: l.strip().startswith("move /y"))
     check("bat: the STAGE pre-check comes before any copy",

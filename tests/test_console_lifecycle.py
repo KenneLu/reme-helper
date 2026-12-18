@@ -110,7 +110,9 @@ def main_run() -> int:
 
 
 if __name__ == "__main__":
+    import conftest
     code = main_run()
     main.close_settings_window()
     time.sleep(0.2)
+    conftest.cleanup_test_sandbox()
     os._exit(code)

@@ -6,18 +6,18 @@ import yaml
 
 from conftest import TOOL  # noqa: E402, F401  (puts src/ on sys.path)
 import main  # noqa: E402
-import test_baseline
+import _baseline
 from _cleanup import scratch  # noqa: E402  (temp_kit 薄封装)
 
 
-# 整套测试必须自包含，理由见 test_baseline 模块。快照放在钉死之后：下面 finally
+# 整套测试必须自包含，理由见 _baseline 模块。快照放在钉死之后：下面 finally
 # 会把 CFG 还原到这个确定性基线，末尾那句 `main.CFG["mode"] == original["mode"]`
 # （验证测试没漏改模式）才有意义。
-test_baseline.pin_clean_baseline()
+_baseline.pin_clean_baseline()
 original = main.deep_copy(main.CFG)
 # 档位断言用的是 openai 梯子（"low" 只在 openai 的合法集合里）。生成器按 **.env 里的
 # LLM_BACKEND** 校验档位（本机可能已切到 deepseek，只有 高/最大 两档），所以这里把
-# env 读取钉成 openai——否则构建结果随每台机器的 .env 漂移，正是 test_baseline 反对的。
+# env 读取钉成 openai——否则构建结果随每台机器的 .env 漂移，正是 _baseline 反对的。
 _saved_read_env = main.read_env_values
 main.read_env_values = lambda: {**_saved_read_env(), "LLM_BACKEND": "openai"}
 try:
@@ -632,16 +632,92 @@ try:
     _sig_newer = main.tray_signature()
     main.HELPER_UPDATE_STATE["newer"] = False
     assert _sig_newer != main.tray_signature(), "更新状态必须参与 tray_signature 比较"
-    # 下载链失败必须**整体失败**（不半装）。模板链路：下载/校验任一失败 RuntimeError
-    # ⇒ 外壳 _fail 返回 False（sha256 缺失中止的语义由模板 verify_zip_sha256 保证，
-    # 此处验证的是"失败透传不误报成功"）。
+    # 源码态安全守卫：源码运行下必须拒绝在线覆盖更新，防止 robocopy /purge 抹平仓库
+    _dl_invoked = []
     def _boom(latest, target_dir, update_dir, log=lambda *a: None, **kw):
+        _dl_invoked.append(latest)
         raise RuntimeError("发布页缺少 xxx.zip.sha256 校验文件，已中止更新")
     main.update_helper.download_and_prepare = _boom
     main.update_helper.check_update = _fake_check(True)
     main.HELPER_UPDATE_STATE["newer"] = True
-    _ok, _detail = main.download_and_apply_helper_update()
-    assert _ok is False and "sha256" in _detail, (_ok, _detail)
+    main.HELPER_UPDATE_STATE["latest"] = "99.0.0"
+
+    # (a) 源码态：菜单项禁用、download_and_apply_helper_update 与 run_helper_update 均拒绝
+    _menu_update_item = [it for it in main.build_menu().items if "下载并更新" in str(it.text)][0]
+    assert _menu_update_item.enabled is False, "源码态托盘「下载并更新」必须禁用"
+    _ok_src, _detail_src = main.download_and_apply_helper_update()
+    assert _ok_src is False and "源码" in _detail_src and not _dl_invoked, (_ok_src, _detail_src, _dl_invoked)
+    _update_messages.clear()
+    main.run_helper_update()
+    assert len(_update_messages) == 1 and "源码" in _update_messages[0] and not _dl_invoked, (_update_messages, _dl_invoked)
+
+    # (b) 冻结态：菜单项启用、下载校验失败透传、缺失 latest 时检查在后台线程执行、无托盘时触发退出、防重入生效
+    _saved_frozen = getattr(main.sys, "frozen", None)
+    _saved_ui_call_upd = main.ui_call
+    _saved_launch_upd = main._launch_pending_update_once
+    _saved_exit_upd = main._exit_after_update_launch
+    _saved_tray_upd = main.TRAY_ICON
+    try:
+        main.sys.frozen = True
+        _menu_update_item_frozen = [it for it in main.build_menu().items if "下载并更新" in str(it.text)][0]
+        assert _menu_update_item_frozen.enabled is True, "冻结态且有新版时「下载并更新」应启用"
+        _ok, _detail = main.download_and_apply_helper_update()
+        assert _ok is False and "sha256" in _detail, (_ok, _detail)
+
+        # run_helper_update：无 latest 时 check_helper_update(force=True) 必须在后台线程执行，不阻塞调用线程
+        _caller_tid = main.threading.get_ident()
+        _check_tids = []
+        _check_done = main.threading.Event()
+        def _bg_check(current_version, force=False, repo=None):
+            _check_tids.append((main.threading.get_ident(), force))
+            _check_done.set()
+            main.update_helper._PUBLISHED["ready"] = None
+            return {"latest": current_version, "current": current_version, "newer": False, "error": ""}
+        main.update_helper.check_update = _bg_check
+        main.HELPER_UPDATE_STATE.update(newer=False, latest="")
+        main.run_helper_update()
+        assert _check_done.wait(1.0), "后台检查线程应在短时间内运行"
+        assert _check_tids and _check_tids[0][0] != _caller_tid and _check_tids[0][1] is True, _check_tids
+        # 等锁释放
+        for _ in range(50):
+            if main._HELPER_UPDATE_LOCK.acquire(blocking=False):
+                main._HELPER_UPDATE_LOCK.release()
+                break
+            main.time.sleep(0.01)
+
+        # run_helper_update：防重入 + TRAY_ICON is None 时选择 apply 必须拉起更新并调用退出钩子
+        _entered = main.threading.Event()
+        _release = main.threading.Event()
+        _exit_called = main.threading.Event()
+        _launched_count = [0]
+        def _blocking_dialog(_work, timeout=None):
+            _entered.set()
+            _release.wait(2.0)
+            return "apply"
+        main.HELPER_UPDATE_STATE.update(newer=True, latest="99.0.0")
+        main.ui_call = _blocking_dialog
+        main._launch_pending_update_once = lambda: (_launched_count.__setitem__(0, _launched_count[0] + 1) or True)
+        main._exit_after_update_launch = lambda: _exit_called.set()
+        main.TRAY_ICON = None
+        _update_messages.clear()
+        main.run_helper_update()
+        assert _entered.wait(1.0), "首次 run_helper_update 应进入更新对话框"
+        main.run_helper_update()
+        assert any("进行中" in m for m in _update_messages), _update_messages
+        _release.set()
+        assert _exit_called.wait(1.0), "TRAY_ICON 为 None 且选择立即更新时必须退出进程"
+        assert _launched_count[0] == 1, _launched_count
+    finally:
+        if _saved_frozen is None:
+            if hasattr(main.sys, "frozen"):
+                delattr(main.sys, "frozen")
+        else:
+            main.sys.frozen = _saved_frozen
+        main.ui_call = _saved_ui_call_upd
+        main._launch_pending_update_once = _saved_launch_upd
+        main._exit_after_update_launch = _saved_exit_upd
+        main.TRAY_ICON = _saved_tray_upd
+
     _update_messages.clear()
     main.update_helper.check_update = _fake_check(False, latest=main.VERSION)
     main.startup_helper_update_check()
@@ -734,14 +810,16 @@ assert _shutdown_args == [], _shutdown_args
 # 18c) 确认框本身失败（无显示环境等）→ 宁可放行也不锁死退出通道。
 main.SHUTDOWN_STARTED.clear()
 _shutdown_args.clear()
+_shutdown_called.clear()
 main.ui_call = lambda work, timeout=None: (_ for _ in ()).throw(TimeoutError("no ui"))
 main.quit_app(_quit_icon, None)
 assert _shutdown_called.wait(1.0), "弹窗失败时应放行退出"
 assert _shutdown_args == [(_quit_icon, True, False, False)], _shutdown_args
 
-# 18d) 勾选“顺便关闭”→ 开关透传给 shutdown_tray（G4.2：清理只限自己启动的实例）。
+# 18d) 勾选“顺便关闭”→ 开关透传给 shutdown_tray（清理只限自己启动的实例）。
 main.SHUTDOWN_STARTED.clear()
 _shutdown_args.clear()
+_shutdown_called.clear()
 main.ui_call = lambda work, timeout=None: (True, True, True)
 main.quit_app(_quit_icon, None)
 assert _shutdown_called.wait(1.0), "勾选清理后应进入清理"
@@ -1070,5 +1148,38 @@ main.notify = _saved_tunnel_notify
 main.TUNNEL_PROCS.clear()
 main.TUNNEL_STATE.clear()
 main.TUNNEL_WANTED.clear()
+
+# 22) save_config 原子写 + 自动建父目录 + 剥离明文 api_key；seed_config 迁移历史 log/ -> logs/
+with scratch("reme-cfg-atomic-") as _cfg_tmp:
+    _cfg_root = Path(_cfg_tmp)
+    _saved_cfg_path = main.CONFIG_PATH
+    _saved_migrate = main.migrate_log_dir
+    try:
+        _nested_cfg = _cfg_root / "sub" / "config.json"
+        main.CONFIG_PATH = _nested_cfg
+        main.CFG["llm"]["api_key"] = "sk-should-be-stripped"
+        main.CFG["embedding"]["api_key"] = "sk-emb-should-be-stripped"
+        main.save_config()
+        assert _nested_cfg.is_file(), "save_config 应自动创建父目录并落盘"
+        assert not list(_nested_cfg.parent.glob("*.tmp")), "原子写完成后不得残留 .tmp 文件"
+        _raw = _nested_cfg.read_text(encoding="utf-8")
+        assert "sk-should-be-stripped" not in _raw and "sk-emb-should-be-stripped" not in _raw
+        _parsed = main.json.loads(_raw)
+        assert "api_key" not in _parsed["llm"] and "api_key" not in _parsed["embedding"]
+        # seed_config 应调用 migrate_log_dir（且在显式设置 REME_HELPER_CONFIG 时跳过）
+        _migrated = []
+        main.migrate_log_dir = lambda log=None: _migrated.append(True) or 0
+        _saved_env_cfg = main.os.environ.pop("REME_HELPER_CONFIG", None)
+        try:
+            main.seed_config()
+            assert len(_migrated) == 1, f"seed_config 应调用 migrate_log_dir: {_migrated}"
+        finally:
+            if _saved_env_cfg is not None:
+                main.os.environ["REME_HELPER_CONFIG"] = _saved_env_cfg
+    finally:
+        main.CONFIG_PATH = _saved_cfg_path
+        main.migrate_log_dir = _saved_migrate
+        main.CFG["llm"].pop("api_key", None)
+        main.CFG["embedding"].pop("api_key", None)
 
 print("reme-helper settings matrix: PASS")

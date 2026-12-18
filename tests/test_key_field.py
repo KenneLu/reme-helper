@@ -8,12 +8,15 @@
   4. 没动过字段 → 保存**不重写** .env 的 Key（否则 40 个星号会覆盖真 Key）。
 用户自己敲的照常按真实长度掩码，那是他自己输的。
 """
+import json
 import os
 import sys
 import time
 from pathlib import Path
 
+import conftest
 from conftest import TOOL  # noqa: E402  (puts src/ on sys.path)
+from _cleanup import scratch  # noqa: E402
 import main  # noqa: E402
 
 LOG = TOOL / "log" / "tests" / "key-field-test.log"
@@ -27,6 +30,7 @@ finished = {"done": False}
 for _name in ("showwarning", "showerror", "showinfo"):
     setattr(main.messagebox, _name, lambda *a, **k: True)
 main.messagebox.askyesno = lambda *a, **k: False
+_REAL_SAVE_CONFIG = main.save_config
 main.save_config = lambda *a, **k: None
 # 假装 .env 里已经有 Key，而且模型与保存值不同（外部工具改过 .env 的情形）
 main.read_env_values = lambda: {"LLM_API_KEY": FAKE_KEY,
@@ -197,10 +201,17 @@ def main_run() -> int:
                           f"bbox=({tx1},{ty1},{tx2},{ty2}) overlapped={overlapped}")
 
                 # ---- 8. Key 不属于 config 草稿（只进 .env）----
-                check("Key 不算未保存改动", "key" not in api["draft"]()["llm"],
+                api["set_field"]("llm_key", TYPED_KEY)
+                api["set_field"]("emb_key", "sk-typed-emb-002")
+                api["instant_flush"]()
+                check("LLM Key 绝不进入 config 草稿",
+                      "api_key" not in api["draft"]()["llm"] and "key" not in api["draft"]()["llm"],
                       str(api["draft"]()["llm"].keys()))
-                check("Key 不写进 config 草稿", "key" not in api["draft"]()["embedding"],
+                check("Embedding Key 绝不进入 config 草稿",
+                      "api_key" not in api["draft"]()["embedding"] and "key" not in api["draft"]()["embedding"],
                       str(api["draft"]()["embedding"].keys()))
+                check("输入新 Key 后仍计入未保存改动",
+                      api["pending_count"]() >= 1, str(api["pending_count"]()))
 
                 # ---- 9. .env 与保存值不同：以 .env 为准（ReMe 实际读 .env）----
                 check("模型按 .env 校正", api["field"]("llm_model") == "model-from-env",
@@ -210,6 +221,51 @@ def main_run() -> int:
                 check("校正会被记录并提示", "llm.model" in api["env_corrected"](),
                       str(api["env_corrected"]()))
                 check("校正提示出现在 toast 里", "校正" in api["last_toast"](), api["last_toast"]())
+
+                # ---- 10. 保存后输入框重置回定长占位符，且真实落盘 config.json 不含明文密钥 ----
+                api["apply_saved_state"]()
+                check("保存新 Key 后 LLM 框重置为定长占位符",
+                      api["field"]("llm_key") == placeholder, repr(api["field"]("llm_key")))
+                check("保存新 Key 后 Embedding 框重置为定长占位符",
+                      api["field"]("emb_key") == placeholder, repr(api["field"]("emb_key")))
+                check("保存新 Key 后 LLM 显示按钮重新禁用",
+                      api["key_toggle_enabled"]("llm") is False, str(api["key_toggle_enabled"]("llm")))
+                check("保存新 Key 后未保存计数归零",
+                      api["pending_count"]() == 0, str(api["pending_count"]()))
+                check("保存后内存 CFG 不含 api_key",
+                      "api_key" not in main.CFG["llm"] and "api_key" not in main.CFG["embedding"],
+                      f"llm={list(main.CFG['llm'])} emb={list(main.CFG['embedding'])}")
+
+                saved_cfg_path = main.CONFIG_PATH
+                try:
+                    with scratch("reme-key-disk-") as tmpdir:
+                        disk_cfg = Path(tmpdir) / "nested" / "config.json"
+                        main.CONFIG_PATH = disk_cfg
+                        # 即使外部代码强行塞入 api_key，save_config 落盘也必须剥离
+                        main.CFG["llm"]["api_key"] = TYPED_KEY
+                        main.CFG["embedding"]["api_key"] = "sk-typed-emb-002"
+                        _REAL_SAVE_CONFIG()
+                        raw_text = disk_cfg.read_text(encoding="utf-8")
+                        parsed = json.loads(raw_text)
+                        check("落盘 config.json 不含 llm.api_key / embedding.api_key",
+                              "api_key" not in parsed.get("llm", {})
+                              and "api_key" not in parsed.get("embedding", {}),
+                              f"llm={list(parsed.get('llm', {}))} emb={list(parsed.get('embedding', {}))}")
+                        check("落盘 config.json 原文不含明文密钥",
+                              TYPED_KEY not in raw_text and "sk-typed-emb-002" not in raw_text,
+                              "plaintext secret found in config.json")
+                        # 模拟旧版脏 config.json：load_config 读取时也必须剥离明文密钥
+                        parsed["llm"]["api_key"] = "sk-legacy-leak-999"
+                        parsed["embedding"]["api_key"] = "sk-legacy-emb-999"
+                        disk_cfg.write_text(json.dumps(parsed), encoding="utf-8")
+                        loaded = main.load_config()
+                        check("load_config 剥离历史残留的 api_key",
+                              "api_key" not in loaded["llm"] and "api_key" not in loaded["embedding"],
+                              f"llm={list(loaded['llm'])} emb={list(loaded['embedding'])}")
+                finally:
+                    main.CONFIG_PATH = saved_cfg_path
+                    main.CFG["llm"].pop("api_key", None)
+                    main.CFG["embedding"].pop("api_key", None)
             except Exception as exc:  # noqa: BLE001
                 check("密钥字段检查未崩溃", False, f"{type(exc).__name__}: {exc}")
             finished["done"] = True
@@ -234,4 +290,5 @@ if __name__ == "__main__":
     code = main_run()
     main.close_settings_window()
     time.sleep(0.2)
+    conftest.cleanup_test_sandbox()
     os._exit(code)

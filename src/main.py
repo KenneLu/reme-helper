@@ -45,7 +45,7 @@ from template import log_kit as _log_kit  # noqa: F402  log_kit 模块（读 LAS
 from template.log_kit import make_logger  # noqa: F402  log_kit 日志（模板正本 1.0.5：named logger + 闭包；log 为 print 形态/可变参数）
 from template.paths import (  # noqa: F402  paths 路径与数据区（模板正本 1.1.4：四区 + _CONFIG/_DATA_DIR env + exe-delete-guard）
     APP_DIR, RUN_DIR, USER_DATA_DIR, LEGACY_CONFIG_PATH, CONFIG_PATH,
-    LOG_DIR, LOG_PATH, hold_exe_delete_guard)
+    LOG_DIR, LOG_PATH, hold_exe_delete_guard, migrate_log_dir)
 try:
     import ctypes
 except ImportError:  # pragma: no cover - Windows 一定有；非 Windows 源码态降级为无弹窗
@@ -72,18 +72,9 @@ import yaml
 from PIL import Image, ImageDraw, ImageFont
 
 
-# 模板化状态：
-#   paths 1.1.3 / log_kit 1.0.3 / tray_kit 2.3.0 / service_link 0.2.0 已是模板正本拷贝
-#     （sync_check [ok]，无 TEMPLATE-LOCAL-OVERRIDE）；i18n 重形态（中文即键 + pairs.json）
-#     属许可的形态分叉，保留；appconfig 是参数文件（设计豁免）。
-#   autostart 已于 （2026-09-27）接入模板 1.2.0（键名参数化 AUTOSTART_KEY=APP_ID，
-#     migrate_autostart 自愈，config 镜像删除——doctor 直查注册表）；
-#   update_helper 已于 （2026-09-28）接线模板 1.5.0；2026-10-26 随模板 1.5.1 修复
-#     包根解析（按内容判定，目录名/版本号不作判据）并确立命名规则：安装目录、exe、
-#     zip 内层都不带版本号，版本进 exe 的 PE 元数据（1.5.0 把资产名当解压目录名，
-#     导致 1.2.16→1.2.17 的托盘更新 STAGE INVALID——安装目录未动，但更新装不上）；
-#   icons 已于 （2026-09-28）接入静态贴图：绘制挪构建侧 src/icon_pipeline.py（4 形态
-#     全量图构建期产出），运行时 tray_icons 按档加载零绘制；NOT-WIRED 申报删除。
+# 共享模板模块（来自 src/template/）：paths、log_kit、tray_kit、i18n、autostart、
+# update_helper、update_ui、temp_kit、tray_icons、tunnel_kit 均已接入使用；
+# 应用差异参数由 src/app_params.py 与 src/template/appconfig.py 维护。
 VERSION = "1.2.27"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DEFAULT_REME_ROOT = r"H:\Tools\ReMe"
@@ -473,9 +464,17 @@ def preset_features(mode: str) -> dict:
 BASELINE_SAVED = "saved"  # 基线 = 磁盘上已保存的配置（自定义模式打开时的起点）
 
 
+def _strip_secret_fields(cfg_like: dict) -> None:
+    """移除 config.json 字典结构中的明文密钥字段（密钥仅存于 .env）。"""
+    for section in ("llm", "embedding"):
+        block = cfg_like.get(section)
+        if isinstance(block, dict):
+            block.pop("api_key", None)
+
+
 def settings_new_draft(cfg: dict, root_value: str) -> dict:
     mode = cfg["mode"]
-    return {
+    draft = {
         "mode": mode,
         "baseline": mode if mode != "custom" else BASELINE_SAVED,
         "features": deep_copy(cfg["custom"]),
@@ -484,7 +483,10 @@ def settings_new_draft(cfg: dict, root_value: str) -> dict:
         "pipeline": deep_copy(cfg["pipeline"]),
         "expose": deep_copy(cfg["expose"]),
         "reme_root": root_value,
+        "key_dirty": {"llm": False, "embedding": False},
     }
+    _strip_secret_fields(draft)
+    return draft
 
 
 def settings_display_features(draft: dict) -> dict:
@@ -676,9 +678,10 @@ def settings_changed_items(draft: dict, saved_cfg: dict, saved_root: str, saved_
     for key in FEATURES:
         if bool(pending_features.get(key)) != bool(effective_features.get(key)):
             items.append(FEATURES[key]["name"])
-    if _strip_probe(draft["llm"]) != _strip_probe(saved_cfg["llm"]):
+    key_dirty = draft.get("key_dirty") or {}
+    if _strip_probe(draft["llm"]) != _strip_probe(saved_cfg["llm"]) or key_dirty.get("llm"):
         items.append("LLM 与模型")
-    if _strip_probe(draft["embedding"]) != _strip_probe(saved_cfg["embedding"]):
+    if _strip_probe(draft["embedding"]) != _strip_probe(saved_cfg["embedding"]) or key_dirty.get("embedding"):
         items.append("Embedding（语义检索）")
     if draft["pipeline"] != saved_cfg["pipeline"]:
         items.append("记忆管道")
@@ -720,6 +723,7 @@ PENDING_FIELD_LABELS = {
     "reme_root": "ReMe 目录",
     "base_url": "Base URL",
     "model": "模型",
+    "api_key": "API Key",
     "max_tokens": "max_tokens",
     "thinking_enable": "允许内部思考",
     "reasoning_effort": "思考强度",
@@ -771,10 +775,15 @@ def settings_pending_details(draft: dict, saved_cfg: dict, saved_root: str, save
             if new_on != old_on:
                 add("自定义模式功能", key, old_on, new_on, label=FEATURES[key]["name"])
     # ---- 2/3. LLM 与模型 / Embedding ----
+    key_dirty = draft.get("key_dirty") or {}
     if _strip_probe(draft["llm"]) != _strip_probe(saved_cfg["llm"]):
         walk("LLM 与模型", _strip_probe(draft["llm"]), _strip_probe(saved_cfg["llm"]))
+    if key_dirty.get("llm"):
+        add("LLM 与模型", "api_key", "", "updated")
     if _strip_probe(draft["embedding"]) != _strip_probe(saved_cfg["embedding"]):
         walk("Embedding（语义检索）", _strip_probe(draft["embedding"]), _strip_probe(saved_cfg["embedding"]))
+    if key_dirty.get("embedding"):
+        add("Embedding（语义检索）", "api_key", "", "updated")
     # ---- 4. 记忆管道 ----
     if draft["pipeline"] != saved_cfg["pipeline"]:
         walk("记忆管道", draft["pipeline"], saved_cfg["pipeline"])
@@ -1243,6 +1252,7 @@ def load_config() -> dict:
         incoming = raw.get(section)
         if isinstance(incoming, dict):
             cfg[section].update(incoming)
+    _strip_secret_fields(cfg)
     normalize_advanced(cfg)
     cfg["targets"] = raw.get("targets") or deep_copy(DEFAULT_CONFIG["targets"])
     if cfg.get("mode") not in MODE_NAMES:
@@ -1284,6 +1294,7 @@ def seed_config() -> None:
     """
     if os.environ.get("REME_HELPER_CONFIG"):
         return
+    migrate_log_dir(log=log)
     if CONFIG_PATH.exists() or not LEGACY_CONFIG_PATH.is_file():
         return
     try:
@@ -1296,10 +1307,33 @@ def seed_config() -> None:
 
 seed_config()
 CFG = load_config()
+CONFIG_LOCK = threading.RLock()
 
 
 def save_config() -> None:
-    CONFIG_PATH.write_text(json.dumps(CFG, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    """线程安全、原子落盘配置，并确保明文 api_key 永不写入 config.json。"""
+    with CONFIG_LOCK:
+        _strip_secret_fields(CFG)
+        payload = json.dumps(CFG, ensure_ascii=False, indent=2) + "\n"
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{CONFIG_PATH.name}.",
+            suffix=".tmp",
+            dir=str(CONFIG_PATH.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, CONFIG_PATH)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
 
 def reme_root() -> Path:
@@ -2517,12 +2551,29 @@ def apply_pipeline_settings(config: dict) -> None:
         dream_cron["cron"] = pipe["dream_cron"]
 
 
+def _apply_expose_allowlist(config: dict, effective_jobs: dict) -> None:
+    """按配置里的 MCP 暴露白名单写入 service.jobs（只保留当前配置实际存在且可服务的 job）。"""
+    expose = expose_values()
+    if not expose["custom"]:
+        return
+    # 只写这份配置里真正存在、且服务层可注册的名字；未知或不可服务项在启动时会被 ReMe 拒绝。
+    allowed = [name for name in expose["jobs"]
+               if name in effective_jobs and is_servable(effective_jobs.get(name))]
+    dropped = [name for name in expose["jobs"] if name not in allowed]
+    if dropped:
+        log(f"expose allowlist: dropped jobs that do not exist in this config: {dropped}")
+    if allowed:
+        config.setdefault("service", {})["jobs"] = allowed
+    else:
+        # 一项都没勾等于不写白名单（全部对外开放），与界面提示一致
+        log("expose allowlist is empty after validation; not writing service.jobs")
+
+
 def generate_full_config(destination: Path | None = None) -> Path:
     """全功能模式：``extends: default`` + 本机覆盖项。
 
-    继承官方 default，所以升级后天然跟随新版；但**凭据、LLM 参数与整理参数必须显式
-    覆盖**——不覆盖的话，界面上的这些字段在服务端根本不生效（以前这份配置是手写的，
-    一直没被重新生成过，改它们等于没改）。
+    继承官方 default，所以升级后天然跟随新版；同时显式覆盖凭据、LLM 参数、整理参数
+    以及自定义 MCP 暴露白名单，确保界面设置在该模式下完整生效。
     """
     env = read_env_values()
     config: dict = {"extends": "default"}
@@ -2549,6 +2600,7 @@ def generate_full_config(destination: Path | None = None) -> Path:
     config["components"] = components
     apply_llm_settings(config, env)
     apply_wrapper_credentials(config, env)
+    _apply_expose_allowlist(config, jobs)
 
     target = destination or mode_config_path("full")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -2607,22 +2659,7 @@ def generate_mode_config(mode: str, destination: Path | None = None) -> Path:
     apply_wrapper_credentials(config, env)
     apply_pipeline_settings(config)
 
-    expose = expose_values()
-    if expose["custom"]:
-        # 只写**这份配置里真正存在、且服务层加得进去**的名字。base_service.add_jobs()
-        # 对白名单里的陌生名字是 raise KeyError，对加不进去的名字是 raise TypeError，
-        # 两种都会让 ReMe 起不来；宁可少写几个，也不能把服务写崩。
-        effective = config.get("jobs") or {}
-        allowed = [name for name in expose["jobs"]
-                   if name in effective and is_servable(effective.get(name))]
-        dropped = [name for name in expose["jobs"] if name not in allowed]
-        if dropped:
-            log(f"expose allowlist: dropped jobs that do not exist in this config: {dropped}")
-        if allowed:
-            config["service"]["jobs"] = allowed
-        else:
-            # 一项都没勾＝不写白名单＝全部对外开放（界面上是这么说的，这里保持一致）
-            log("expose allowlist is empty after validation; not writing service.jobs")
+    _apply_expose_allowlist(config, config.get("jobs") or {})
 
     target = destination or mode_config_path(mode)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -2685,17 +2722,18 @@ def ui_post(work) -> None:
 
 
 def start_ui_thread(wait: float = 20.0) -> None:
-    """按需启动 UI 线程（进程内唯一）。"""
+    """按需启动 UI 线程（进程内唯一）；并发调用方统一等待就绪信号后再投递任务。"""
     with UI_LOCK:
         thread = UI_HOST.get("thread")
-        if thread is not None and thread.is_alive():
-            return
-        UI_HOST["ready"].clear()
-        UI_HOST["error"] = ""
-        thread = threading.Thread(target=ui_thread_main, name="reme-helper-ui", daemon=True)
-        UI_HOST["thread"] = thread
-        thread.start()
-    UI_HOST["ready"].wait(wait)
+        if thread is None or not thread.is_alive():
+            UI_HOST["ready"].clear()
+            UI_HOST["error"] = ""
+            UI_HOST["root"] = None
+            thread = threading.Thread(target=ui_thread_main, name="reme-helper-ui", daemon=True)
+            UI_HOST["thread"] = thread
+            thread.start()
+    if not in_ui_thread():
+        UI_HOST["ready"].wait(wait)
 
 
 def report_ui_exception(exc_type, exc_value, exc_tb) -> None:
@@ -2736,7 +2774,20 @@ def ui_call(work, timeout: float | None = None):
         wrapper()
     else:
         ui_post(wrapper)
-        if not done.wait(timeout):
+        thread = UI_HOST.get("thread")
+        if UI_HOST.get("error") or UI_HOST.get("root") is None or thread is None or not thread.is_alive():
+            if not done.wait(0.05):
+                detail = UI_HOST.get("error") or "UI thread is not running"
+                raise RuntimeError(f"UI thread unavailable: {detail}")
+        if timeout is None:
+            while not done.wait(0.5):
+                thread = UI_HOST.get("thread")
+                if UI_HOST.get("error") or thread is None or not thread.is_alive():
+                    if done.is_set():
+                        break
+                    detail = UI_HOST.get("error") or "UI thread exited"
+                    raise RuntimeError(f"UI thread unavailable: {detail}")
+        elif not done.wait(timeout):
             raise TimeoutError("UI 线程没有在限定时间内响应")
 
     if "error" in box:
@@ -4916,18 +4967,21 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
             ttk.Label(holder, text=text, font=FONT_HINT, foreground=THEME["muted"], justify="left",
                       wraplength=560).grid(row=row, column=1, sticky="w", pady=(2, 0))
 
-        def inline_hint(holder, row: int, text: str) -> None:
-            ttk.Label(holder, text=text, font=FONT_HINT, foreground=THEME["muted"]).grid(
-                row=row, column=2, sticky="w", padx=(8, 0))
+        def inline_hint(holder, row: int, text: str):
+            label = ttk.Label(holder, text=text, font=FONT_HINT, foreground=THEME["muted"])
+            label.grid(row=row, column=2, sticky="w", padx=(8, 0))
+            return label
 
         # ---------- 草稿状态（保存前只改这里） ----------
         draft = settings_new_draft(CFG, str(reme_root()))
         env_merge = merge_env_defaults(draft, read_env_values())
         saved_snapshot = [deep_copy(CFG), str(reme_root()), CFG["mode"]]
+        _strip_secret_fields(saved_snapshot[0])
 
         env_values = read_env_values()
         llm_key_present = bool(str(env_values.get("LLM_API_KEY") or "").strip())
         emb_key_present = bool(str(env_values.get("EMBEDDING_API_KEY") or "").strip())
+        key_present = {"llm": llm_key_present, "embedding": emb_key_present}
 
         root_var = tk.StringVar(value=draft["reme_root"])
         mode_var = tk.StringVar(value=draft["mode"])
@@ -5145,8 +5199,8 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
             command=lambda: llm_key_entry.configure(show="" if llm_key_show.get() else "*"))
         llm_key_toggle.pack(side="left", padx=(8, 0))
         install_key_field(llm_key_entry, llm_key_var, llm_key_toggle, llm_key_show)
-        inline_hint(llm_holder, 2, "（已配置；不动这里＝不改，输入新 Key 才覆盖）" if llm_key_present
-                    else "（未配置；填写后保存）")
+        llm_key_hint = inline_hint(llm_holder, 2, "（已配置；不动这里＝不改，输入新 Key 才覆盖）" if llm_key_present
+                                   else "（未配置；填写后保存）")
         field_label(llm_holder, 3, "max_tokens", "token", "llm_tokens", lambda: reset_field("llm", "max_tokens"))
         llm_tokens_entry = ttk.Entry(llm_holder, textvariable=llm_tokens_var, width=10)
         llm_tokens_entry.grid(row=3, column=1, sticky="w", pady=(8, 0))
@@ -5207,8 +5261,8 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
             command=lambda: emb_key_entry.configure(show="" if emb_key_show.get() else "*"))
         emb_key_toggle.pack(side="left", padx=(8, 0))
         install_key_field(emb_key_entry, emb_key_var, emb_key_toggle, emb_key_show)
-        inline_hint(emb_holder, 3, "（已配置；不动这里＝不改，输入新 Key 才覆盖）" if emb_key_present
-                    else "（未配置；填写后保存）")
+        emb_key_hint = inline_hint(emb_holder, 3, "（已配置；不动这里＝不改，输入新 Key 才覆盖）" if emb_key_present
+                                   else "（未配置；填写后保存）")
         field_label(emb_holder, 4, "维度", None, "embedding_dims", lambda: reset_field("embedding", "dimensions"))
         emb_dims_entry = ttk.Entry(emb_holder, textvariable=emb_dims_var, width=10)
         emb_dims_entry.grid(row=4, column=1, sticky="w", pady=(8, 0))
@@ -5594,6 +5648,11 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
             draft["pipeline"] = deep_copy(saved_snapshot[0]["pipeline"])
             draft["expose"] = deep_copy(saved_snapshot[0]["expose"])
             draft["reme_root"] = saved_snapshot[1]
+            draft["key_dirty"] = {"llm": False, "embedding": False}
+            llm_key_show.set(False)
+            llm_key_var.set(KEY_MASK_PLACEHOLDER if key_present["llm"] else "")
+            emb_key_show.set(False)
+            emb_key_var.set(KEY_MASK_PLACEHOLDER if key_present["embedding"] else "")
             targets_data.clear()
             targets_data.extend(deep_copy(saved_snapshot[0].get("targets", [])))
             refresh_target_tree()
@@ -5686,6 +5745,11 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
             draft["embedding"] = deep_copy(saved_snapshot[0]["embedding"])
             draft["pipeline"] = deep_copy(saved_snapshot[0]["pipeline"])
             draft["expose"] = deep_copy(saved_snapshot[0]["expose"])
+            draft["key_dirty"] = {"llm": False, "embedding": False}
+            llm_key_show.set(False)
+            llm_key_var.set(KEY_MASK_PLACEHOLDER if key_present["llm"] else "")
+            emb_key_show.set(False)
+            emb_key_var.set(KEY_MASK_PLACEHOLDER if key_present["embedding"] else "")
             toast("已撤销修改，回到已保存的配置")
             apply_widgets()
             refresh_state()
@@ -5763,17 +5827,12 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
                 model=emb_model_var.get().strip(),
                 dimensions=clamp_int(emb_dims_var.get(), 64, 8192, PRESET_EMBEDDING["dimensions"]),
             )
-            # 密钥字段不进草稿就永远不算「未保存改动」：改了 Key 要立刻计入，未改则沿用
-            # 已保存值（没有 key 字段就保持没有，避免启动即误报两条）。
+            # 密钥只写入 .env，绝不写入 draft["llm"]/draft["embedding"] 或 config.json；
+            # 用独立布尔标记反映未保存改动，确保改了 Key 即刻计入且不落盘明文。
+            key_dirty = draft.setdefault("key_dirty", {"llm": False, "embedding": False})
             for _section, _key_var in (("llm", llm_key_var), ("embedding", emb_key_var)):
-                if key_field_untouched(_key_var.get()):
-                    _saved = saved_snapshot[0].get(_section, {})
-                    if "api_key" in _saved:
-                        draft[_section]["api_key"] = str(_saved.get("api_key") or "")
-                    else:
-                        draft[_section].pop("api_key", None)
-                else:
-                    draft[_section]["api_key"] = _key_var.get().strip()
+                draft[_section].pop("api_key", None)
+                key_dirty[_section] = not key_field_untouched(_key_var.get())
             draft["pipeline"].update(
                 scan_days=clamp_int(scan_days_var.get(), 1, 14, 2),
                 max_units=clamp_int(max_units_var.get(), 1, 20, 5),
@@ -6171,17 +6230,31 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
             CFG["custom"] = deep_copy(draft["features"])
             CFG["llm"] = deep_copy(draft["llm"])
             CFG["embedding"] = deep_copy(draft["embedding"])
+            _strip_secret_fields(CFG)
             CFG["pipeline"] = deep_copy(draft["pipeline"])
             CFG["expose"] = deep_copy(draft["expose"])
             CFG["targets"] = deep_copy(targets_data)
 
         def apply_saved_state(detail: str) -> None:
             """After a successful save: adopt the new baseline and keep the window open."""
+            llm_touched = not key_field_untouched(llm_key_var.get())
+            emb_touched = not key_field_untouched(emb_key_var.get())
             commit_draft()
             CFG["mode"] = draft["mode"]  # 真实保存流程里 switch_mode / save_config 已把它落盘
             saved_snapshot[0] = deep_copy(CFG)
             saved_snapshot[1] = str(reme_root())
             saved_snapshot[2] = CFG["mode"]
+            if llm_touched:
+                key_present["llm"] = True
+                llm_key_show.set(False)
+                llm_key_var.set(KEY_MASK_PLACEHOLDER)
+                llm_key_hint.configure(text=t("（已配置；不动这里＝不改，输入新 Key 才覆盖）"))
+            if emb_touched:
+                key_present["embedding"] = True
+                emb_key_show.set(False)
+                emb_key_var.set(KEY_MASK_PLACEHOLDER)
+                emb_key_hint.configure(text=t("（已配置；不动这里＝不改，输入新 Key 才覆盖）"))
+            draft["key_dirty"] = {"llm": False, "embedding": False}
             apply_widgets()
             refresh_state()
             toast(f"已保存：{detail}（窗口保持打开）", seconds=6)
@@ -6726,7 +6799,18 @@ def _helper_update_icon():
     return None
 
 
+_HELPER_UPDATE_LOCK = threading.Lock()
 _UPDATE_LAUNCHED = {"value": False}
+
+
+def _exit_after_update_launch() -> None:
+    """无托盘句柄时在拉起替换脚本后立即退出，避免占住安装目录中的可执行文件。"""
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001
+        pass
+    os._exit(0)
 
 
 def _launch_pending_update_once() -> bool:
@@ -6743,47 +6827,62 @@ def _launch_pending_update_once() -> bool:
 
 
 def run_helper_update() -> None:
-    """托盘/设置页「下载并更新」：统一 update_ui 弹窗（进度 → 已完成 → 立即/稍后）。
-
-    1.19：替换旧的「下载后自己弹结果框」与「立即自动替换」两种 reme 私有形态；
-    文案与按钮全部来自模板 update_ui（四个工具同构）。
-    """
-    latest = HELPER_UPDATE_STATE.get("latest")
-    if not HELPER_UPDATE_STATE.get("newer") or not latest:
-        ok, detail = check_helper_update(force=True)
-        if not ok or not HELPER_UPDATE_STATE.get("newer"):
-            notify(detail or t("已是最新版本"))
-            return
-        latest = HELPER_UPDATE_STATE.get("latest")
+    """托盘/设置页「下载并更新」：统一 update_ui 弹窗（进度 → 已完成 → 立即/稍后）。"""
+    if not getattr(sys, "frozen", False):
+        msg = t("源码运行模式不支持在线覆盖更新，请使用打包后的 exe 或手动拉取源码更新")
+        log("helper update refused: running from source")
+        notify(msg)
+        return
+    if not _HELPER_UPDATE_LOCK.acquire(blocking=False):
+        notify(t("更新下载正在进行中，请勿重复触发"))
+        return
 
     def work() -> None:
-        def download(progress):
-            update_helper.download_and_prepare(
-                latest, str(APP_DIR), str(HELPER_UPDATE_STAGING), log=log,
-                backup_dir=str(HELPER_UPDATE_BACKUP), progress=progress)
-            return update_helper.pending_cmd()
-
         try:
-            decision = ui_call(lambda: update_ui.run_download_dialog(
-                download, lang=i18n.current_lang(), app_name=t(APP_NAME), log=log,
-                parent=ui_parent(), icon=_helper_update_icon()))
-        except Exception as exc:  # noqa: BLE001
-            log(f"helper update dialog failed: {exc}")
-            notify(t("下载/校验更新包失败：") + str(exc))
-            return
-        if decision == "apply":
-            if not _launch_pending_update_once():
-                notify(t("启动更新程序失败"))
-                return
-            log("helper update: user chose apply; shutting down to replace files")
-            if TRAY_ICON is not None:
-                # 零中断更新：helper 换装期间 ReMe 与隧道保持运行，重启后自动重新接入
-                shutdown_tray(TRAY_ICON, stop_reme=False, stop_tunnels=False)
-            return
-        if decision == "later":
-            log("helper update: user chose later; applies when the tray exits")
+            latest = HELPER_UPDATE_STATE.get("latest")
+            if not HELPER_UPDATE_STATE.get("newer") or not latest:
+                ok, detail = check_helper_update(force=True)
+                if not ok or not HELPER_UPDATE_STATE.get("newer"):
+                    notify(detail or t("已是最新版本"))
+                    return
+                latest = HELPER_UPDATE_STATE.get("latest")
 
-    threading.Thread(target=work, daemon=True).start()
+            def download(progress):
+                update_helper.download_and_prepare(
+                    latest, str(APP_DIR), str(HELPER_UPDATE_STAGING), log=log,
+                    backup_dir=str(HELPER_UPDATE_BACKUP), progress=progress)
+                return update_helper.pending_cmd()
+
+            try:
+                decision = ui_call(lambda: update_ui.run_download_dialog(
+                    download, lang=i18n.current_lang(), app_name=t(APP_NAME), log=log,
+                    parent=ui_parent(), icon=_helper_update_icon()))
+            except Exception as exc:  # noqa: BLE001
+                log(f"helper update dialog failed: {exc}")
+                notify(t("下载/校验更新包失败：") + str(exc))
+                return
+            if decision == "apply":
+                if not _launch_pending_update_once():
+                    notify(t("启动更新程序失败"))
+                    return
+                log("helper update: user chose apply; shutting down to replace files")
+                if TRAY_ICON is not None:
+                    # 零中断更新：helper 换装期间 ReMe 与隧道保持运行，重启后自动重新接入
+                    shutdown_tray(TRAY_ICON, stop_reme=False, stop_tunnels=False)
+                else:
+                    # 无托盘句柄时也要立即退出，否则替换脚本无法覆盖当前运行目录
+                    _exit_after_update_launch()
+                return
+            if decision == "later":
+                log("helper update: user chose later; applies when the tray exits")
+        finally:
+            _HELPER_UPDATE_LOCK.release()
+
+    try:
+        threading.Thread(target=work, name="reme-helper-update", daemon=True).start()
+    except Exception:
+        _HELPER_UPDATE_LOCK.release()
+        raise
 
 
 def copy_upgrade_prompt_from_tray() -> None:
@@ -7017,7 +7116,7 @@ def build_menu() -> pystray.Menu:
                          lambda _icon, _item: tray_check_helper_update()),
         pystray.MenuItem(menu_text("下载并更新 ReMe 助手"),
                          lambda _icon, _item: run_helper_update(),
-                         enabled=lambda _item: bool(HELPER_UPDATE_STATE.get("newer"))),
+                         enabled=lambda _item: bool(getattr(sys, "frozen", False)) and bool(HELPER_UPDATE_STATE.get("newer"))),
         pystray.MenuItem(menu_text("复制 ReMe 助手更新步骤（交给 AI 执行）"),
                          lambda _icon, _item: copy_helper_upgrade_prompt_from_tray()),
         pystray.Menu.SEPARATOR,
@@ -7547,64 +7646,72 @@ def confirm_quit_dialog() -> tuple[bool, bool, bool]:
 
 
 QUIT_CONFIRM = confirm_quit_dialog   # 测试缝：可替换为返回 (confirmed, stop_reme, stop_tunnels) 的桩
+_QUIT_DIALOG_LOCK = threading.Lock()
+
+
+def _quit_app_worker(icon) -> None:
+    """在后台线程执行退出确认与收尾，不阻塞托盘菜单回调线程。"""
+    lock_held = True
+    try:
+        if SHUTDOWN_STARTED.is_set():
+            return
+        stop_reme = bool(CFG.get("quit_stop_reme", False))
+        stop_tunnels = bool(CFG.get("quit_stop_tunnels", False))
+        confirmed = True
+        try:
+            # 模态确认框耗时由用户决定，不设固定业务超时；UI 线程不可用时由 ui_call 立即报错。
+            confirmed, stop_reme, stop_tunnels = ui_call(QUIT_CONFIRM)
+        except Exception as exc:
+            # 降级链：富对话框失败 → 原生确认框（清理按持久化配置）→ 原生也失败（UI 不可用）→ 放行退出且不动服务。
+            log(f"quit dialog failed ({type(exc).__name__}: {exc}); falling back to native confirm")
+            try:
+                confirmed = bool(ui_call(lambda: messagebox.askyesno(
+                    APP_NAME,
+                    "确定退出 ReMe 助手？清理选项按配置（退出后可在配置中修改）。",
+                    parent=ui_parent(),
+                )))
+            except Exception as exc2:
+                log(f"native confirm failed ({type(exc2).__name__}: {exc2}); "
+                    f"proceeding without confirmation (services untouched by default)")
+                stop_reme = stop_tunnels = False
+        if not confirmed:
+            return
+        CFG["quit_stop_reme"] = bool(stop_reme)
+        CFG["quit_stop_tunnels"] = bool(stop_tunnels)
+        save_config()
+        if not claim_shutdown():
+            return
+        STOP_EVENT.set()
+        if stop_reme and stop_tunnels:
+            notify("正在安全退出：正在停止服务与隧道…")
+        elif stop_reme:
+            notify("正在安全退出：正在停止 ReMe 服务…")
+        elif stop_tunnels:
+            notify("正在安全退出：正在停止 ssh 隧道…")
+        else:
+            notify("正在安全退出（ReMe 与隧道保持运行）…")
+        # SHUTDOWN_STARTED 已置位，后续重复退出由它拦住；释放对话框锁再执行收尾清理。
+        _QUIT_DIALOG_LOCK.release()
+        lock_held = False
+        shutdown_tray(icon, claimed=True, stop_reme=bool(stop_reme), stop_tunnels=bool(stop_tunnels))
+    finally:
+        if lock_held:
+            _QUIT_DIALOG_LOCK.release()
 
 
 def quit_app(icon, _item) -> None:
-    """托盘菜单的「退出」：确认框 + 清理勾选（G4.2），再立即归还 pystray 回调线程，清理在后台执行。
-
-    pystray wraps every menu callback in a final ``update_menu()``. Running ``icon.stop()`` inside
-    that same callback can leave WM_STOP waiting behind the callback/menu teardown. Returning first
-    lets its Win32 message loop unwind and consume the stop posted by the worker.
-    """
-    # 二次确认只挂在托盘菜单这条人工路径上；`--quit`（更新器/外部工具在用）绝不能被弹窗卡住。
-    # 弹窗必须进 UI 线程（pystray 回调线程绝不碰 Tcl），所以用 ui_call 同步拿结果。
-    stop_reme = bool(CFG.get("quit_stop_reme", False))
-    stop_tunnels = bool(CFG.get("quit_stop_tunnels", False))
-    confirmed = True
+    """托盘菜单的「退出」：立即归还 pystray 回调线程，确认框与清理在后台线程串行执行。"""
+    if SHUTDOWN_STARTED.is_set():
+        return
+    if not _QUIT_DIALOG_LOCK.acquire(blocking=False):
+        log("quit dialog already open; ignoring duplicate quit click")
+        return
     try:
-        confirmed, stop_reme, stop_tunnels = ui_call(QUIT_CONFIRM, timeout=60.0)
-    except Exception as exc:
-        # 降级链（G4.1 条款 4 × G4.2 条款 5 互补，禁止跳过确认）：
-        # 富对话框失败 → 原生确认框（清理按持久化配置）→ 原生也失败（无 UI 的纯托盘
-        # 实例，唯一豁免）→ 放行退出；默认不清理，服务无损。
-        log(f"quit dialog failed ({type(exc).__name__}: {exc}); falling back to native confirm")
-        try:
-            confirmed = bool(ui_call(lambda: messagebox.askyesno(
-                APP_NAME,
-                "确定退出 ReMe 助手？清理选项按配置（退出后可在配置中修改）。",
-                parent=ui_parent(),
-            ), timeout=60.0))
-        except Exception as exc2:
-            log(f"native confirm failed ({type(exc2).__name__}: {exc2}); "
-                f"proceeding without confirmation (services untouched by default)")
-            # **没人问过用户 ⇒ 一律不动服务**（lead 2026-09-19 撤回旧批准）。
-            # 旧行为沿用已存配置，等于拿"用户在**有确认框**时保存的偏好"去执行一次
-            # **没人确认过**的破坏性动作——勾过"退出时停服务"的用户会因为一次坏弹窗
-            # 被静默停掉服务/隧道。辅助机制坏掉不得触发破坏性动作。
-            # 与 dsh/ocx 的 `return True, False` 同形；**原生框那一支仍按已存配置走**
-            # （那时用户确实被问到了，只是没有勾选框），两条分支因此保持可分。
-            stop_reme = stop_tunnels = False
-    if not confirmed:
-        return
-    # 持久化勾选（G4.2 条款 5：记住选择，下次退出沿用）
-    CFG["quit_stop_reme"] = bool(stop_reme)
-    CFG["quit_stop_tunnels"] = bool(stop_tunnels)
-    save_config()
-    if not claim_shutdown():
-        return
-    STOP_EVENT.set()
-    if stop_reme and stop_tunnels:
-        notify("正在安全退出：正在停止服务与隧道…")
-    elif stop_reme:
-        notify("正在安全退出：正在停止 ReMe 服务…")
-    elif stop_tunnels:
-        notify("正在安全退出：正在停止 ssh 隧道…")
-    else:
-        notify("正在安全退出（ReMe 与隧道保持运行）…")
-    threading.Thread(target=shutdown_tray, args=(icon,),
-                     kwargs={"claimed": True, "stop_reme": bool(stop_reme),
-                             "stop_tunnels": bool(stop_tunnels)},
-                     daemon=True).start()
+        threading.Thread(target=_quit_app_worker, args=(icon,),
+                         name="reme-helper-quit", daemon=True).start()
+    except Exception:
+        _QUIT_DIALOG_LOCK.release()
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -7744,32 +7851,35 @@ def _rmtree_verified(path, what: str = "temp dir") -> bool:
 
 
 def download_and_apply_helper_update() -> tuple[bool, str]:
-    """托盘「下载并更新」：模板 download_and_prepare → **立即** launch_pending_cmd。
-
-    reme 的交互形态是"下载完马上起替换脚本、本窗口随后关"（调用方看到 True 后自己
-    shutdown_tray）——与模板默认的"发布 PENDING_CMD、退出收尾时拉起"（三仓形态）不同，
-    这里显式保 reme 形态。失败早退清暂存（_rmtree_verified，reme 私有强化）保留。
-    """
-    check_helper_update()   # 确保 update_ready() 已发布（无头直调时也要拿到目标版本）
-    latest = update_helper.update_ready()
-    if not latest:
-        return False, t("没有可用的更新目标（检查更新失败或已是最新）")
-
-    def _fail(message: str):
-        if not _rmtree_verified(HELPER_UPDATE_STAGING, "helper update download"):
-            message += t("（提示：临时目录未能删除，见日志）")
-        return False, message
-
+    """无头 `--helper-update` 更新入口：下载校验更新包并立即拉起替换脚本。"""
+    if not getattr(sys, "frozen", False):
+        log("helper update refused: running from source")
+        return False, t("源码运行模式不支持在线覆盖更新，请使用打包后的 exe 或手动拉取源码更新")
+    if not _HELPER_UPDATE_LOCK.acquire(blocking=False):
+        return False, t("更新下载正在进行中，请勿重复触发")
     try:
-        update_helper.download_and_prepare(
-            latest, str(APP_DIR), str(HELPER_UPDATE_STAGING), log=log,
-            backup_dir=str(HELPER_UPDATE_BACKUP))
-    except Exception as exc:  # noqa: BLE001
-        return _fail(t("下载/校验更新包失败：") + str(exc))
-    if not _launch_pending_update_once():
-        return _fail(t("启动更新程序失败"))
-    log(f"update staged via template 1.5.1 -> {APP_DIR} (tag v{latest})")
-    return True, t("更新已开始，本窗口会关闭；新版本会自己起来")
+        check_helper_update()   # 确保 update_ready() 已发布（无头直调时也要拿到目标版本）
+        latest = update_helper.update_ready()
+        if not latest:
+            return False, t("没有可用的更新目标（检查更新失败或已是最新）")
+
+        def _fail(message: str):
+            if not _rmtree_verified(HELPER_UPDATE_STAGING, "helper update download"):
+                message += t("（提示：临时目录未能删除，见日志）")
+            return False, message
+
+        try:
+            update_helper.download_and_prepare(
+                latest, str(APP_DIR), str(HELPER_UPDATE_STAGING), log=log,
+                backup_dir=str(HELPER_UPDATE_BACKUP))
+        except Exception as exc:  # noqa: BLE001
+            return _fail(t("下载/校验更新包失败：") + str(exc))
+        if not _launch_pending_update_once():
+            return _fail(t("启动更新程序失败"))
+        log(f"update staged -> {APP_DIR} (tag v{latest})")
+        return True, t("更新已开始，本窗口会关闭；新版本会自己起来")
+    finally:
+        _HELPER_UPDATE_LOCK.release()
 
 
 def helper_upgrade_prompt(target: str = "") -> str:

@@ -15,7 +15,7 @@ deliberately the strict direction: if someone later adds a personal default to
 the build fails, and no developer identifiers have to be written down here to
 catch it.
 
-``test_baseline.py`` guards the config shape from the other side.
+``_baseline.py`` guards the config shape from the other side.
 
 Usage: python make_release_config.py <output path>
 """
@@ -38,8 +38,12 @@ BLANK_PATHS = (
     ("reme_root",),
     ("llm", "base_url"),
     ("llm", "model"),
-    ("llm", "api_key"),
     ("embedding", "base_url"),
+)
+
+# Secret fields that belong exclusively in .env and must never appear in config.json.
+STRIP_PATHS = (
+    ("llm", "api_key"),
     ("embedding", "api_key"),
 )
 
@@ -65,7 +69,7 @@ ALLOWED_VALUES: dict[tuple[str, ...], set[Any]] = {
     ("pipeline", "dream_cron"): {"0 23 * * *"},
     ("expose", "custom"): {False},
     # The shipped allowlist is the app's built-in default copy; its contents are
-    # part of the contract with test_baseline.py, so pin the exact list here.
+    # part of the contract with _baseline.py, so pin the exact list here.
     ("expose", "jobs"): {tuple(app.EXPOSE_DEFAULT_FALLBACK)},
 }
 
@@ -79,6 +83,16 @@ def build_template() -> dict:
         for key in path[:-1]:
             node = node.setdefault(key, {})
         node[path[-1]] = ""
+
+    for path in STRIP_PATHS:
+        node = template
+        for key in path[:-1]:
+            if not isinstance(node, dict):
+                node = None
+                break
+            node = node.get(key)
+        if isinstance(node, dict):
+            node.pop(path[-1], None)
 
     template["mode"] = "custom"
     # Never start anything behind the user's back on first launch.
@@ -100,7 +114,11 @@ def find_offending_values(template: dict) -> list[str]:
     def walk(node: Any, path: tuple[str, ...]) -> None:
         if isinstance(node, dict):
             for key, value in node.items():
-                walk(value, path + (key,))
+                child_path = path + (key,)
+                if child_path in STRIP_PATHS:
+                    offending.append(f"{'.'.join(child_path)} must not exist in config.json")
+                    continue
+                walk(value, child_path)
             return
         if path in ALLOWED_VALUES:
             candidate = tuple(node) if isinstance(node, list) else node
