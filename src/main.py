@@ -38,6 +38,7 @@ import i18n_bridge  # noqa: F402  迁移垫层：中文原文→键反查 + 语�
 from template.autostart import autostart  # noqa: F402  autostart 开机自启（1.2.0：键名 AUTOSTART_KEY=APP_ID）
 from template.update_helper import update_helper  # noqa: F402  update_helper 在线更新 1.5.3
 from template import update_ui  # noqa: F402  统一更新弹窗（进度/立即更新/稍后更新）
+from template import config_kit  # noqa: F402  原子 JSON 配置持久化与密钥守卫
 from template import temp_kit  # noqa: F402  临时目录/崩溃日志标准件（logs\crash\；不可写时兜底 %TEMP%\<APP_ID>\crash\）
 from template.tray_icons import tray_icons
 from template.tunnel_kit import tunnel_kit  # noqa: F402  ：隧道参数正本
@@ -51,20 +52,29 @@ try:
 except ImportError:  # pragma: no cover - Windows 一定有；非 Windows 源码态降级为无弹窗
     ctypes = None
 
+from template.tray_kit import (  # noqa: F402  tray_kit 单实例互斥体、重复启动移交与菜单占用探测器
+    acquire_single_instance,
+    clear_stale_show_request,
+    consume_show_request as _tray_consume_show_request,
+    make_show_request_path,
+    menu_is_open,
+    mutex_name_is_valid,
+    request_show_existing as _tray_request_show_existing,
+    single_instance_free,
+)
+
 # reme 专有派生：模板 paths.py 只出四区正本与稳定安装位，下面这些由四区派生，不进模板件。
 DIAG_LOG_DIR = RUN_DIR / "log"        # 诊断输出跟「这次跑的那个包」走（构建脚本在这里读/清）
 QUIT_REQUEST_PATH = USER_DATA_DIR / "quit.request"   # --quit 请求文件（与 tray_kit 契约同形）
-SHOW_REQUEST_PATH = USER_DATA_DIR / "show.request"   # 第二实例请求常驻实例打开/前置设置页（1.2.14）
-# `<APP>_CONFIG` 显式钉配置与 `<APP>_DATA_DIR` 数据根重定向都由模板 paths 1.1.3 提供
+SHOW_REQUEST_PATH = make_show_request_path(USER_DATA_DIR)   # 第二实例请求常驻实例打开/前置设置页
+# `<APP>_CONFIG` 显式钉配置与 `<APP>_DATA_DIR` 数据根重定向都由模板 paths 提供
 # （CONFIG_PATH / USER_DATA_DIR）；main.py 不再自己接管 env。
-# 图标资产与多帧渲染参数（reme 专有：运行态着色 + 任务栏高 DPI 帧表，G5）
+# 图标资产与多帧渲染参数（reme 专有：运行态着色 + 任务栏高 DPI 帧表）
 ICON_PATH = RUN_DIR / f"{APP_ID}.ico"
 ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
 TASKBAR_ICON_PATH = RUN_DIR / f"{APP_ID}-taskbar.ico"
 TASKBAR_ICON_SIZES = (16, 20, 24, 28, 30, 32, 36, 40, 42, 48, 56, 64, 96, 128, 256)
 TRAY_HICON_PIXELS = 32
-from template.tray_kit import (  # noqa: F402  tray_kit 单实例互斥体（mutex 四件）+ 菜单占用探测器
-    acquire_single_instance, menu_is_open, mutex_name_is_valid, single_instance_free)
 
 import psutil
 import pystray
@@ -1254,7 +1264,10 @@ def load_config() -> dict:
             cfg[section].update(incoming)
     _strip_secret_fields(cfg)
     normalize_advanced(cfg)
-    cfg["targets"] = raw.get("targets") or deep_copy(DEFAULT_CONFIG["targets"])
+    if "targets" in raw and isinstance(raw["targets"], list):
+        cfg["targets"] = deep_copy(raw["targets"])
+    else:
+        cfg["targets"] = deep_copy(DEFAULT_CONFIG["targets"])
     if cfg.get("mode") not in MODE_NAMES:
         cfg["mode"] = "minimal"
     try:
@@ -1311,29 +1324,16 @@ CONFIG_LOCK = threading.RLock()
 
 
 def save_config() -> None:
-    """线程安全、原子落盘配置，并确保明文 api_key 永不写入 config.json。"""
+    """线程安全、原子落盘配置，并经 config_kit 阻断明文 api_key 写入 config.json。"""
     with CONFIG_LOCK:
         _strip_secret_fields(CFG)
-        payload = json.dumps(CFG, ensure_ascii=False, indent=2) + "\n"
-        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{CONFIG_PATH.name}.",
-            suffix=".tmp",
-            dir=str(CONFIG_PATH.parent),
+        config_kit.save_json_config(
+            CONFIG_PATH,
+            CFG,
+            merge_existing=True,
+            strip_keys=("llm.api_key", "embedding.api_key", "api_key"),
+            forbidden_keys=("llm.api_key", "embedding.api_key", "api_key"),
         )
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_path, CONFIG_PATH)
-        except Exception:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
 
 
 def reme_root() -> Path:
@@ -1674,12 +1674,22 @@ def merge_env_defaults(draft: dict, env: dict) -> dict:
     return {"filled": filled, "corrected": corrected}
 
 
+def _venv_dir(root: Path | None = None) -> Path:
+    """兼容 venv 与 .venv 两种虚拟环境目录命名，优先返回已存在的目录。"""
+    base = root or reme_root()
+    for name in ("venv", ".venv"):
+        candidate = base / name
+        if (candidate / "Scripts" / "python.exe").is_file() or candidate.is_dir():
+            return candidate
+    return base / "venv"
+
+
 def reme_exe() -> Path:
-    return reme_root() / "venv" / "Scripts" / "reme.exe"
+    return _venv_dir() / "Scripts" / "reme.exe"
 
 
 def reme_python() -> Path:
-    return reme_root() / "venv" / "Scripts" / "python.exe"
+    return _venv_dir() / "Scripts" / "python.exe"
 
 
 def mode_config_path(mode: str | None = None) -> Path:
@@ -1689,7 +1699,7 @@ def mode_config_path(mode: str | None = None) -> Path:
 
 
 def official_default_path() -> Path:
-    return reme_root() / "venv" / "Lib" / "site-packages" / "reme" / "config" / "default.yaml"
+    return _venv_dir() / "Lib" / "site-packages" / "reme" / "config" / "default.yaml"
 
 
 # 升级提示词「依赖变化」一项要展示的 agentscope pin。优先读 ReMe 自己的 venv 里**实际装的**
@@ -1968,9 +1978,19 @@ def env_file_text() -> str:
 
 
 def write_env_values(updates: dict[str, str]) -> None:
-    """Update .env keys in place, keeping unrelated lines and comments."""
+    """Update .env keys in place, keeping unrelated lines and comments, rejecting newline injection."""
     path = reme_root() / ".env"
-    remaining = {key: value for key, value in updates.items() if value is not None}
+    remaining: dict[str, str] = {}
+    for key, value in updates.items():
+        if value is None:
+            continue
+        key_text = str(key).strip()
+        val_text = str(value)
+        if not key_text or "\r" in key_text or "\n" in key_text or "=" in key_text:
+            raise ValueError(f"Invalid .env key: {key!r}")
+        if "\r" in val_text or "\n" in val_text:
+            raise ValueError(f"Invalid newline in .env value for {key_text}")
+        remaining[key_text] = val_text
     lines = env_file_text().splitlines()
     out: list[str] = []
     for line in lines:
@@ -1983,6 +2003,7 @@ def write_env_values(updates: dict[str, str]) -> None:
         out.append(line)
     for key, value in remaining.items():
         out.append(f"{key}={value}")
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
 
 
@@ -2678,6 +2699,7 @@ STOP_EVENT = threading.Event()
 MONITOR_WAKE_EVENT = threading.Event()
 SHUTDOWN_STARTED = threading.Event()
 SHUTDOWN_LOCK = threading.Lock()
+TRAY_LOOP_ENDED = threading.Event()
 SHUTDOWN_FORCE_TIMEOUT = 30.0
 STATE = {"phase": "stopped", "healthy": False, "pid": None, "managed": False, "message": ""}
 SERVICE_PROCESS: subprocess.Popen | None = None
@@ -3088,30 +3110,50 @@ def matching_reme_processes() -> list[psutil.Process]:
     return found
 
 
+def _close_service_log_handle() -> None:
+    """安全关闭并释放托管 ReMe 子进程的日志文件句柄。"""
+    global SERVICE_LOG_HANDLE
+    handle = SERVICE_LOG_HANDLE
+    SERVICE_LOG_HANDLE = None
+    if handle is not None:
+        try:
+            handle.close()
+        except OSError:
+            pass
+
+
 def refresh_service_state() -> None:
-    """刷新 ReMe 服务状态；进程仍在时对偶发超时做连续失败防抖，进程退出则立即切回停止。"""
-    global _MONITOR_CONSECUTIVE_FAILURES
+    """刷新 ReMe 服务状态；避让启停过渡态，进程退出时同步回收子进程句柄。"""
+    global _MONITOR_CONSECUTIVE_FAILURES, SERVICE_PROCESS
+    if state_copy().get("phase") in ("starting", "stopping"):
+        return
     healthy = probe_health(MONITOR_PROBE_TIMEOUT)
     processes = matching_reme_processes()
     pid = processes[0].pid if processes else None
     transient_count = 0
     with STATE_LOCK:
+        if STATE.get("phase") in ("starting", "stopping"):
+            return
+        if SERVICE_PROCESS is not None and SERVICE_PROCESS.poll() is not None:
+            SERVICE_PROCESS = None
+            _close_service_log_handle()
+        managed = bool(SERVICE_PROCESS)
         if healthy:
             _MONITOR_CONSECUTIVE_FAILURES = 0
-            STATE.update(phase="running", healthy=True, pid=pid, managed=bool(SERVICE_PROCESS), message="")
+            STATE.update(phase="running", healthy=True, pid=pid, managed=managed, message="")
         elif not processes:
             _MONITOR_CONSECUTIVE_FAILURES = 0
-            STATE.update(phase="stopped", healthy=False, pid=None, managed=bool(SERVICE_PROCESS), message="")
+            STATE.update(phase="stopped", healthy=False, pid=None, managed=managed, message="")
         elif STATE.get("healthy"):
             _MONITOR_CONSECUTIVE_FAILURES += 1
             if _MONITOR_CONSECUTIVE_FAILURES < MONITOR_FAILURE_THRESHOLD:
                 transient_count = _MONITOR_CONSECUTIVE_FAILURES
-                STATE.update(phase="running", healthy=True, pid=pid, managed=bool(SERVICE_PROCESS), message="")
+                STATE.update(phase="running", healthy=True, pid=pid, managed=managed, message="")
             else:
-                STATE.update(phase="error", healthy=False, pid=pid, managed=bool(SERVICE_PROCESS), message="")
+                STATE.update(phase="error", healthy=False, pid=pid, managed=managed, message="")
         else:
             _MONITOR_CONSECUTIVE_FAILURES = MONITOR_FAILURE_THRESHOLD
-            STATE.update(phase="error", healthy=False, pid=pid, managed=bool(SERVICE_PROCESS), message="")
+            STATE.update(phase="error", healthy=False, pid=pid, managed=managed, message="")
     if transient_count:
         detail = last_probe_detail() or "no detail"
         log(f"health probe transient failure ({transient_count}/{MONITOR_FAILURE_THRESHOLD}): {detail}")
@@ -3258,27 +3300,30 @@ def adopted_reme_pid():
 
 
 def stop_service(include_tunnels: bool = True, only_attached: bool = True) -> tuple[bool, str]:
-    global SERVICE_PROCESS, SERVICE_LOG_HANDLE
+    global SERVICE_PROCESS
     if include_tunnels:
         stop_all_tunnels()
     processes = matching_reme_processes()
     if only_attached:
-        # G4.2 条款 2/3：只终止接入实例（规范端点的监听者）；多开的调试实例是旁观者
+        # 只终止接入实例（规范端点的监听者）；旁观者调试实例保持不动
         attached = adopted_reme_pid()
         processes = [proc for proc in processes if proc.pid == attached] if attached else []
-    if not processes and not probe_health():
+    managed_alive = bool(SERVICE_PROCESS and SERVICE_PROCESS.poll() is None)
+    if not processes and not managed_alive and not probe_health():
+        SERVICE_PROCESS = None
+        _close_service_log_handle()
         set_state(phase="stopped", healthy=False, pid=None, managed=False, message="")
         return True, "ReMe 已经停止"
     set_state(phase="stopping")
+    terminated_pids: set[int] = set()
     for proc in processes:
         terminate_process_tree(proc.pid)
-    if SERVICE_PROCESS and SERVICE_PROCESS.poll() is None:
+        terminated_pids.add(proc.pid)
+    if SERVICE_PROCESS and SERVICE_PROCESS.poll() is None and SERVICE_PROCESS.pid not in terminated_pids:
         terminate_process_tree(SERVICE_PROCESS.pid)
     wait_for_health(False, 10, STOP_PROBE_TIMEOUT)
     SERVICE_PROCESS = None
-    if SERVICE_LOG_HANDLE:
-        SERVICE_LOG_HANDLE.close()
-        SERVICE_LOG_HANDLE = None
+    _close_service_log_handle()
     healthy = probe_health()
     set_state(phase="error" if healthy else "stopped", healthy=healthy, pid=None, managed=False)
     return (not healthy), ("停止失败，2333端口仍响应" if healthy else "ReMe 已停止")
@@ -3329,25 +3374,19 @@ def ssh_command(target: dict, remote_command: str | None = None) -> list[str]:
         "ConnectTimeout=8",
         "-o",
         "StrictHostKeyChecking=accept-new",
-        "-p",
-        str(target.get("port", 22)),
     ]
     if target.get("key"):
         command += ["-i", str(Path(target["key"]).expanduser())]
     if remote_command is None:
-        #长连接参数段走 tunnel_kit 正本。
-        # 降级留痕：本工具自愈形态 =
-        # ServerAlive 让死连接自退 + 既有 refresh_tunnels 单拍拉回，**无 N 次确认
-        # 防抖/退避翻倍**。升级迁移
-        # tunnel_kit.TunnelTarget（ensure=N=3 确认+完整退避）**改期至 reme 下次
-        # 大版本动刀**——见模板 tunnel_kit README「最低消费口径」节。
-        command += tunnel_kit.build_reverse_args(
+        # 长连接参数段来自 tunnel_kit（已包含 -p）；在目标主机前插入 "--" 防止选项注入。
+        reverse_args = tunnel_kit.build_reverse_args(
             {"host": target_connection(target), "port": target.get("port", 22),
              "remote_port": int(target.get("remote_port", 22333)),
              "local_host": "127.0.0.1", "local_port": 2333},
             remote_bind="127.0.0.1")
+        command += [*reverse_args[:-1], "--", reverse_args[-1]]
     else:
-        command += [target_connection(target), remote_command]
+        command += ["-p", str(target.get("port", 22)), "--", target_connection(target), remote_command]
     return command
 
 
@@ -3393,13 +3432,11 @@ def start_tunnel(target: dict) -> tuple[bool, str]:
         return False, f"应用正在退出，已取消启动 {target['name']} 隧道"
     if not probe_health(MONITOR_PROBE_TIMEOUT):
         return False, "ReMe 尚未运行"
-    # 进入这里就是「希望它连着」；随后调用的 stop_tunnel 会清掉这个标记，所以要在这里先立起来。
     TUNNEL_WANTED[key] = True
     if probe_tunnel(target):
         set_tunnel_state(target, True)
         return True, f"{target['name']} 隧道已经连接"
-    stop_tunnel(target)
-    TUNNEL_WANTED[key] = True
+    stop_tunnel(target, clear_wanted=False)
     try:
         process = subprocess.Popen(
             ssh_command(target),
@@ -3408,31 +3445,33 @@ def start_tunnel(target: dict) -> tuple[bool, str]:
             stderr=subprocess.DEVNULL,
             creationflags=CREATE_NO_WINDOW,
         )
-        TUNNEL_PROCS[key] = process
     except OSError as exc:
         return False, f"SSH 启动失败：{exc}"
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline and process.poll() is None:
         if STOP_EVENT.is_set():
-            stop_tunnel(target)
+            if process.poll() is None:
+                terminate_process_tree(process.pid)
+            stop_tunnel(target, clear_wanted=False)
             return False, f"应用正在退出，已取消启动 {target['name']} 隧道"
         if probe_tunnel(target):
+            TUNNEL_PROCS[key] = process
             set_tunnel_state(target, True)
             log(f"tunnel started target={key} pid={process.pid}")
             return True, f"{target['name']} 隧道已连接"
         time.sleep(1)
-    stop_tunnel(target)
+    if process.poll() is None:
+        terminate_process_tree(process.pid)
+    # 连接失败仅清理本次进程，保留 TUNNEL_WANTED，确保 VM 恢复后由健康检查自动重连。
+    stop_tunnel(target, clear_wanted=False)
     return False, f"{target['name']} 隧道连接失败，请检查 SSH 密钥和 VM"
 
 
-def stop_tunnel(target: dict) -> None:
-    """停隧道，并记下「这是用户主动停的」。
-
-    没有这个标记的话，健康检查会把它当成掉线又拉起来——用户点了「停止」却看到隧道
-    自己回来了。标记由 start_tunnel 清除。
-    """
+def stop_tunnel(target: dict, clear_wanted: bool = True) -> None:
+    """停止隧道；用户主动停止时清除 TUNNEL_WANTED，失败清理时可传 clear_wanted=False 保留自愈意图。"""
     key = target_key(target)
-    TUNNEL_WANTED[key] = False
+    if clear_wanted:
+        TUNNEL_WANTED[key] = False
     process = TUNNEL_PROCS.pop(key, None)
     if process and process.poll() is None:
         terminate_process_tree(process.pid)
@@ -3914,7 +3953,18 @@ def open_env_template() -> None:
 
 
 def toggle_autostart(_icon, _item) -> None:
-    autostart.set_autostart(not autostart.is_autostart_enabled())
+    want = not autostart.is_autostart_enabled()
+    try:
+        autostart.set_autostart(want)
+        ok = autostart.is_autostart_enabled() == want
+    except Exception as exc:  # noqa: BLE001 - 注册表写入失败不得中断托盘回调
+        log(f"autostart toggle failed: {exc}")
+        ok = False
+    if ok:
+        notify(t("已开启开机自启") if want else t("已关闭开机自启"))
+    else:
+        notify(t("修改开机自启失败，请查看日志"))
+    refresh_tray_menu(force=True)
 
 
 def toggle_start_on_launch(_icon, _item) -> None:
@@ -4077,6 +4127,23 @@ def target_line(target: dict) -> str:
     return f"{enabled} {target['name']}  {target['host']}  {connected} {key_status}"
 
 
+def _stop_tunnel_async(target_snapshot: dict) -> None:
+    """在后台线程持 ACTION_LOCK 停止隧道，避免阻塞托盘或 UI 线程。"""
+    snapshot = deep_copy(target_snapshot)
+
+    def worker() -> None:
+        try:
+            with ACTION_LOCK:
+                stop_tunnel(snapshot)
+        except Exception as exc:  # noqa: BLE001
+            log(f"async stop_tunnel failed: {exc}")
+        finally:
+            if TRAY_ICON and not SHUTDOWN_STARTED.is_set():
+                refresh_tray_menu()
+
+    threading.Thread(target=worker, name="reme-stop-tunnel", daemon=True).start()
+
+
 def toggle_target(target: dict):
     def action(_icon, _item):
         target["enabled"] = not target.get("enabled", True)
@@ -4084,7 +4151,7 @@ def toggle_target(target: dict):
         if target["enabled"] and service_is_healthy():
             run_action(lambda: start_tunnel(target), notify_result=False)
         else:
-            stop_tunnel(target)
+            _stop_tunnel_async(target)
             if TRAY_ICON:
                 refresh_tray_menu()
     return action
@@ -4121,9 +4188,10 @@ def edit_target(_icon=None, _item=None) -> None:
             others = [item for item in CFG["targets"] if item is not selected]
             try:
                 validate_targets(others + [candidate])
-                stop_tunnel(selected)
+                old_snapshot = deep_copy(selected)
                 selected.clear(); selected.update(candidate)
                 save_config()
+                _stop_tunnel_async(old_snapshot)
             except ValueError as exc:
                 messagebox.showerror(APP_NAME, str(exc), parent=parent)
         if TRAY_ICON:
@@ -4141,9 +4209,10 @@ def delete_target(_icon=None, _item=None) -> None:
             return
         accepted = messagebox.askyesno(APP_NAME, f"确定删除 {selected['name']}（{selected['host']}）？", parent=parent)
         if accepted:
-            stop_tunnel(selected)
+            old_snapshot = deep_copy(selected)
             CFG["targets"] = [item for item in CFG["targets"] if item is not selected]
             save_config()
+            _stop_tunnel_async(old_snapshot)
             if TRAY_ICON:
                 refresh_tray_menu()
     ui_post(ui)
@@ -4530,13 +4599,6 @@ def translate_tree(widget) -> None:
         elif cls == "Treeview":
             for column in widget.cget("columns"):
                 widget.heading(column, text=t(str(widget.heading(column, "text"))))
-        elif cls in ("TCombobox", "Combobox"):
-            values = list(widget.cget("values") or [])
-            if values:
-                widget.configure(values=[t(value) for value in values])
-        elif cls == "TNotebook":
-            for index in range(widget.index("end")):
-                widget.tab(index, text=t(str(widget.tab(index, "text"))))
         elif cls in ("TCombobox", "Combobox"):
             values = list(widget.cget("values") or [])
             if values:
@@ -5031,8 +5093,11 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
         reset_widgets: dict = {}
         model_caps: dict = {}              # {model_id: capabilities}，由「刷新模型」填充
         effort_dropped = {"label": ""}     # 因当前后台/模型不接受而被清空的档位
+        saving = {"active": False}
 
         def reset_field(section_name: str, key: str) -> None:
+            if saving["active"]:
+                return
             collect_widgets()
             settings_reset_field(draft, section_name, key, saved_snapshot[0])
             collapsed = settings_collapse_mode(draft)
@@ -5639,6 +5704,8 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
                 log(f"toast failed: {exc}")
 
         def discard_all():
+            if saving["active"]:
+                return
             if not messagebox.askyesno(APP_NAME, "放弃所有未保存的改动？", parent=root):
                 return
             draft["mode"] = saved_snapshot[2]
@@ -6114,18 +6181,23 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
                            f"待保存：{'、'.join(pending[:4])}" + ("…" if len(pending) > 4 else "")),
                     foreground=THEME["muted"])
             if save_button is not None:
-                save_button.configure(state="normal" if (pending and installed) else "disabled")
+                if saving["active"]:
+                    save_button.configure(state="disabled")
+                else:
+                    save_button.configure(state="normal" if (pending and installed) else "disabled")
                 if not installed:
                     Tooltip.update_text(save_button, "未检测到 ReMe 安装：请先安装（或点上方“复制安装提示词”）")
                 else:
                     Tooltip.update_text(save_button, "把待保存改动写入配置并重启服务（窗口不会关闭）")
             if discard_button is not None:
-                discard_button.configure(state="normal" if pending else "disabled")
+                discard_button.configure(
+                    state="disabled" if saving["active"] else ("normal" if pending else "disabled")
+                )
 
             # 固定预设下也可能有被调过的参数，所以这里一视同仁地按“与基线是否有差异”判断。
             resettable = settings_resettable(draft, saved_snapshot[0])
             for name, widget in reset_widgets.items():
-                on = name in resettable
+                on = (not saving["active"]) and (name in resettable)
                 if isinstance(widget, LinkLabel):
                     widget.set_enabled(on)
                     if not editable:
@@ -6135,7 +6207,7 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
             if reset_all_button is not None:
                 baseline_is_saved = draft.get("baseline", BASELINE_SAVED) == BASELINE_SAVED
                 reset_all_button.configure(
-                    state="normal" if (resettable and not baseline_is_saved) else "disabled")
+                    state="normal" if ((not saving["active"]) and resettable and not baseline_is_saved) else "disabled")
 
         def env_updates_for_save() -> dict:
             """保存时要写进 .env 的值（在 commit_draft() 之后调用）。
@@ -6177,6 +6249,8 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
             return key_field_value(emb_key_var.get(), str(read_env_values().get("EMBEDDING_API_KEY") or "").strip())
 
         def reset_feature(key: str) -> None:
+            if saving["active"]:
+                return
             collect_widgets()
             settings_reset_feature(draft, key, saved_snapshot[0])
             collapsed = settings_collapse_mode(draft)
@@ -6186,6 +6260,8 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
             refresh_state()
 
         def reset_section(section_name: str) -> None:
+            if saving["active"]:
+                return
             collect_widgets()
             settings_reset_section(draft, section_name, saved_snapshot[0])
             collapsed = settings_collapse_mode(draft)
@@ -6197,6 +6273,8 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
             refresh_state()
 
         def reset_all() -> None:
+            if saving["active"]:
+                return
             collect_widgets()
             if not messagebox.askyesno(
                 APP_NAME,
@@ -6235,8 +6313,42 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
             CFG["expose"] = deep_copy(draft["expose"])
             CFG["targets"] = deep_copy(targets_data)
 
-        def apply_saved_state(detail: str) -> None:
+        def apply_saved_state(
+            detail: str,
+            *,
+            committed_cfg: dict | None = None,
+            committed_root: str | None = None,
+            committed_mode: str | None = None,
+            saved_llm_key: str | None = None,
+            saved_emb_key: str | None = None,
+        ) -> None:
             """After a successful save: adopt the new baseline and keep the window open."""
+            if committed_cfg is not None:
+                # 异步保存完成：以实际落盘的配置快照刷新基线，不对实时 draft 调 commit_draft()，
+                # 既保证内存 CFG 与磁盘 config.json 一致，又保留保存期间的二次编辑为未保存改动。
+                saved_snapshot[0] = deep_copy(committed_cfg)
+                _strip_secret_fields(saved_snapshot[0])
+                saved_snapshot[1] = str(committed_root if committed_root is not None else reme_root())
+                saved_snapshot[2] = str(committed_mode if committed_mode is not None else saved_snapshot[0]["mode"])
+                llm_saved = saved_llm_key is not None and not key_field_untouched(saved_llm_key)
+                emb_saved = saved_emb_key is not None and not key_field_untouched(saved_emb_key)
+                if llm_saved:
+                    key_present["llm"] = True
+                    llm_key_hint.configure(text=t("（已配置；不动这里＝不改，输入新 Key 才覆盖）"))
+                    if llm_key_var.get() == saved_llm_key:
+                        llm_key_show.set(False)
+                        llm_key_var.set(KEY_MASK_PLACEHOLDER)
+                if emb_saved:
+                    key_present["embedding"] = True
+                    emb_key_hint.configure(text=t("（已配置；不动这里＝不改，输入新 Key 才覆盖）"))
+                    if emb_key_var.get() == saved_emb_key:
+                        emb_key_show.set(False)
+                        emb_key_var.set(KEY_MASK_PLACEHOLDER)
+                collect_widgets()
+                refresh_state()
+                toast(f"已保存：{detail}（窗口保持打开）", seconds=6)
+                return
+
             llm_touched = not key_field_untouched(llm_key_var.get())
             emb_touched = not key_field_untouched(emb_key_var.get())
             commit_draft()
@@ -6380,10 +6492,39 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
             set_pipe_status(True, f"reindex({scope}) 运行中…")
             submit(lambda: run_reme_job("reindex", {"scope": scope}), set_pipe_status)
 
+        def _compute_env_updates(draft_snap: dict, llm_key_text: str, emb_key_text: str) -> dict:
+            """基于已采集的草稿与密钥快照计算 .env 写入项，避免后台线程访问 Tk 变量。"""
+            updates: dict = {}
+            existing_env = read_env_values()
+            if draft_snap["llm"].get("base_url"):
+                updates["LLM_BASE_URL"] = draft_snap["llm"]["base_url"]
+                if not existing_env.get("LLM_BACKEND"):
+                    updates["LLM_BACKEND"] = "openai"
+            if draft_snap["llm"].get("model"):
+                updates["LLM_MODEL_NAME"] = draft_snap["llm"]["model"]
+            if not key_field_untouched(llm_key_text):
+                updates["LLM_API_KEY"] = llm_key_text.strip()
+            if draft_snap["embedding"].get("base_url"):
+                updates["EMBEDDING_BASE_URL"] = draft_snap["embedding"]["base_url"]
+                if not existing_env.get("EMBEDDING_BACKEND"):
+                    updates["EMBEDDING_BACKEND"] = "openai"
+            if draft_snap["embedding"].get("model"):
+                updates["EMBEDDING_MODEL_NAME"] = draft_snap["embedding"]["model"]
+            if not key_field_untouched(emb_key_text):
+                updates["EMBEDDING_API_KEY"] = emb_key_text.strip()
+            return updates
+
         def save() -> None:
+            if saving["active"]:
+                return
             collect_widgets()
             pending = changed_items()
             if not pending:
+                return
+            try:
+                validate_targets(targets_data)
+            except ValueError as exc:
+                messagebox.showerror(APP_NAME, str(exc), parent=root)
                 return
             features = draft["features"] if draft["mode"] == "custom" else preset_features(draft["mode"])
             if features.get("embedding") and not draft["embedding"]["probe_ok"]:
@@ -6397,59 +6538,137 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
                 APP_NAME, f"保存会重启 ReMe（约 10 秒）。\n\n待保存改动：{len(pending)} 项。继续？", parent=root
             ):
                 return
-            old_cfg = deep_copy(CFG)
-            env_backup = env_file_text()
-            try:
-                validate_targets(targets_data)
-                commit_draft()
-                env_updates = env_updates_for_save()
-                if env_updates:
-                    write_env_values(env_updates)
-                requested_mode = draft["mode"]
-                valid, detail = validate_install(requested_mode)
-                if not valid:
-                    raise ValueError(detail)
-                tunnels_were_running = any(TUNNEL_STATE.values())
-                if tunnels_were_running:
-                    stop_all_tunnels()
-                old_mode = old_cfg["mode"]
-                CFG["mode"] = old_mode
-                save_config()
-                if requested_mode != old_mode:
-                    ok, switch_detail = switch_mode(requested_mode)
-                    if not ok:
-                        raise ValueError(switch_detail)
-                else:
-                    CFG["mode"] = requested_mode
-                    save_config()
-                    if was_running:
-                        stop_service()
-                        ok, start_detail = start_service(requested_mode)
-                        if not ok:
-                            raise ValueError(start_detail)
-                        detail = detail + "；服务已按新配置重启"
-                if tunnels_were_running and service_is_healthy():
-                    tunnel_ok, tunnel_detail = start_all_tunnels()
-                    if not tunnel_ok:
-                        raise ValueError(tunnel_detail)
-                apply_saved_state(detail)
-                messagebox.showinfo(APP_NAME, "配置已保存。\n" + detail + "\n\n窗口保持打开，可继续调整。", parent=root)
-                if TRAY_ICON:
-                    refresh_tray_menu()
-            except Exception as exc:  # noqa: BLE001 - surfaced to the user
-                changed = CFG != old_cfg
-                CFG.clear()
-                CFG.update(old_cfg)
-                try:
-                    write_env_text(env_backup)
-                except Exception as env_exc:  # noqa: BLE001
-                    log(f"env rollback failed: {env_exc}")
-                if changed:
-                    save_config()
-                    if was_running:
-                        stop_service()
-                        start_service(old_cfg["mode"])
-                messagebox.showerror(APP_NAME, str(exc), parent=root)
+
+            # 在 UI 线程采集完毕后立即切忙碌态，耗时的校验/启停/隧道重连移至后台线程并持 ACTION_LOCK
+            draft_snap = deep_copy(draft)
+            targets_snap = deep_copy(targets_data)
+            llm_key_text = llm_key_var.get()
+            emb_key_text = emb_key_var.get()
+            saving["active"] = True
+            save_button.configure(state="disabled", text=t("正在保存…"))
+            discard_button.configure(state="disabled")
+            refresh_state()
+
+            def _save_worker() -> None:
+                ok_saved = False
+                result_detail = ""
+                error_text = ""
+                committed_cfg: dict | None = None
+                committed_root: str | None = None
+                committed_mode: str | None = None
+                with ACTION_LOCK:
+                    old_cfg = deep_copy(CFG)
+                    env_backup = env_file_text()
+                    env_written = False
+                    yaml_touched = False
+                    service_stopped = False
+                    try:
+                        CFG["reme_root"] = draft_snap["reme_root"]
+                        CFG["custom"] = deep_copy(draft_snap["features"])
+                        CFG["llm"] = deep_copy(draft_snap["llm"])
+                        CFG["embedding"] = deep_copy(draft_snap["embedding"])
+                        _strip_secret_fields(CFG)
+                        CFG["pipeline"] = deep_copy(draft_snap["pipeline"])
+                        CFG["expose"] = deep_copy(draft_snap["expose"])
+                        CFG["targets"] = deep_copy(targets_snap)
+                        env_updates = _compute_env_updates(draft_snap, llm_key_text, emb_key_text)
+                        if env_updates:
+                            env_written = True
+                            write_env_values(env_updates)
+                        requested_mode = draft_snap["mode"]
+                        yaml_touched = True
+                        valid, detail = validate_install(requested_mode)
+                        if not valid:
+                            raise ValueError(detail)
+                        tunnels_were_running = any(TUNNEL_STATE.values())
+                        if tunnels_were_running:
+                            stop_all_tunnels()
+                        old_mode = old_cfg["mode"]
+                        CFG["mode"] = old_mode
+                        save_config()
+                        if requested_mode != old_mode:
+                            service_stopped = True
+                            ok, switch_detail = switch_mode(requested_mode)
+                            if not ok:
+                                raise ValueError(switch_detail)
+                        else:
+                            CFG["mode"] = requested_mode
+                            save_config()
+                            if was_running:
+                                service_stopped = True
+                                stop_service()
+                                ok, start_detail = start_service(requested_mode)
+                                if not ok:
+                                    raise ValueError(start_detail)
+                                detail = detail + "；服务已按新配置重启"
+                        if tunnels_were_running and service_is_healthy():
+                            tunnel_ok, tunnel_detail = start_all_tunnels()
+                            if not tunnel_ok:
+                                # 部分 VM 离线时保留已生效的配置与服务，仅提示未连接隧道，不做过度回滚
+                                log(f"save: partial tunnel reconnect failure (config kept): {tunnel_detail}")
+                                detail = detail + "\n" + t("部分 ssh 隧道未连接：") + tunnel_detail
+                        committed_cfg = deep_copy(CFG)
+                        _strip_secret_fields(committed_cfg)
+                        committed_root = str(reme_root())
+                        committed_mode = committed_cfg["mode"]
+                        ok_saved = True
+                        result_detail = detail
+                    except Exception as exc:  # noqa: BLE001 - surfaced to the user
+                        changed = CFG != old_cfg
+                        CFG.clear()
+                        CFG.update(old_cfg)
+                        try:
+                            write_env_text(env_backup)
+                        except Exception as env_exc:  # noqa: BLE001
+                            log(f"env rollback failed: {env_exc}")
+                        if changed:
+                            save_config()
+                        if was_running and (changed or env_written or service_stopped) and not STOP_EVENT.is_set():
+                            stop_service()
+                            start_service(old_cfg["mode"])
+                        elif (not was_running) and (changed or env_written or yaml_touched):
+                            try:
+                                generate_mode_config(old_cfg["mode"])
+                            except Exception as gen_exc:  # noqa: BLE001
+                                log(f"yaml rollback failed: {gen_exc}")
+                        error_text = str(exc)
+
+                def _finish_save() -> None:
+                    saving["active"] = False
+                    alive = False
+                    try:
+                        alive = bool(root.winfo_exists())
+                    except tk.TclError:
+                        alive = False
+                    if alive:
+                        save_button.configure(text=t("验证并保存"))
+                    if ok_saved:
+                        if alive:
+                            apply_saved_state(
+                                result_detail,
+                                committed_cfg=committed_cfg,
+                                committed_root=committed_root,
+                                committed_mode=committed_mode,
+                                saved_llm_key=llm_key_text,
+                                saved_emb_key=emb_key_text,
+                            )
+                            messagebox.showinfo(
+                                APP_NAME,
+                                "配置已保存。\n" + result_detail + "\n\n窗口保持打开，可继续调整。",
+                                parent=root,
+                            )
+                        if TRAY_ICON:
+                            refresh_tray_menu()
+                    else:
+                        if alive:
+                            refresh_state()
+                            messagebox.showerror(APP_NAME, error_text, parent=root)
+                        else:
+                            notify(error_text)
+
+                ui_post(_finish_save)
+
+            threading.Thread(target=_save_worker, name="reme-settings-save", daemon=True).start()
 
         apply_widgets()
         collect_widgets()   # 草稿对齐窗口显示值：此后所有判定都以窗口为准
@@ -6523,6 +6742,9 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
                     "install_prompt": lambda: reme_install_prompt(str(root_var.get().strip() or DEFAULT_REME_ROOT)),
                     "copy_prompt": lambda: copy_install_prompt(),
                     "set_root": lambda value: (root_var.set(value), collect_widgets(), refresh_state()),
+                    "save": lambda: save(),
+                    "discard_all": lambda: discard_all(),
+                    "saving": lambda: bool(saving["active"]),
                     "apply_saved_state": lambda: apply_saved_state("（测试）"),
                     "window_alive": lambda: bool(root.winfo_exists()),
                     "window_title": lambda: str(root.title()),
@@ -6584,6 +6806,8 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
                         "dream_button": str(dream_button.cget("state")),
                         "reindex_button": str(reindex_button.cget("state")),
                         "save_button": str(save_button.cget("state")),
+                        "save_button_text": str(save_button.cget("text")),
+                        "discard_button": str(discard_button.cget("state")),
                         "reset_all_button": str(reset_all_button.cget("state")),
                         "footer": footer_label.cget("text"),
                         "llm_status": llm_status.cget("text"),
@@ -6741,10 +6965,10 @@ def helper_version_text(_item=None) -> str:
     text = t("ReMe 助手版本：") + VERSION
     if not HELPER_UPDATE_STATE.get("checked"):
         return text
-    if HELPER_UPDATE_STATE.get("detail"):
-        return text + t("（检查更新失败）")
     if HELPER_UPDATE_STATE.get("newer"):
         return text + t("（有新版 ") + str(HELPER_UPDATE_STATE.get("latest") or "") + "）"
+    if HELPER_UPDATE_STATE.get("detail"):
+        return text + t("（检查更新失败）")
     return text + t("（已是最新）")
 
 
@@ -7314,29 +7538,31 @@ def monitor_loop() -> None:
     last_signature = None
     last_icon = None
     while True:
-        before = state_copy()
-        refresh_service_state()
-        refresh_tunnels()
-        after = state_copy()
-        if before.get("phase") != after.get("phase"):
-            detail = last_probe_detail()
-            suffix = f" ({detail})" if detail and after.get("phase") == "error" else ""
-            log(f"state changed {before.get('phase')} -> {after.get('phase')}{suffix}")
-        if TRAY_ICON is not None:
-            icon_state = (bool(after["healthy"]), any(TUNNEL_STATE.values()))
-            # 图标还没注册进外壳时改它没有意义：pystray 会发 NIM_MODIFY，而外壳里还没有
-            # 这条记录，必然返回失败。**不要在 visible 之前更新 last_icon**，否则这一轮
-            # 的比对结果被吃掉，真正生效的那次就永远不来了。
-            if icon_state != last_icon and TRAY_ICON.visible:
-                last_icon = icon_state
-                TRAY_ICON.icon = tray_icons.get(_tray_state_key(*icon_state))
-            signature = tray_signature()
-            if signature != last_signature:
-                last_signature = signature
-                refresh_tray_menu()
-        # 等待放在最后：第一轮必须立刻探测。菜单改间隔时唤醒一次，让新值马上生效；
-        # 稳态 20 秒也只是一次 localhost HTTP + 进程状态检查，不会反复建立 SSH。
-        interval = int(CFG.get("probe_interval_sec", 300))
+        try:
+            before = state_copy()
+            refresh_service_state()
+            refresh_tunnels()
+            after = state_copy()
+            if before.get("phase") != after.get("phase"):
+                detail = last_probe_detail()
+                suffix = f" ({detail})" if detail and after.get("phase") == "error" else ""
+                log(f"state changed {before.get('phase')} -> {after.get('phase')}{suffix}")
+            if TRAY_ICON is not None:
+                icon_state = (bool(after["healthy"]), any(TUNNEL_STATE.values()))
+                # 图标注册进外壳后再改：避免未可见前吃掉比对结果
+                if icon_state != last_icon and TRAY_ICON.visible:
+                    last_icon = icon_state
+                    TRAY_ICON.icon = tray_icons.get(_tray_state_key(*icon_state))
+                signature = tray_signature()
+                if signature != last_signature:
+                    last_signature = signature
+                    refresh_tray_menu()
+        except Exception as exc:  # noqa: BLE001 - 监控循环异常记日志后继续，永不静默终止
+            log(f"monitor loop error: {type(exc).__name__}: {exc}")
+        try:
+            interval = max(1, int(CFG.get("probe_interval_sec", 300)))
+        except (TypeError, ValueError):
+            interval = 300
         MONITOR_WAKE_EVENT.wait(interval)
         MONITOR_WAKE_EVENT.clear()
         if STOP_EVENT.is_set():
@@ -7344,48 +7570,32 @@ def monitor_loop() -> None:
 
 
 def request_show_existing() -> int:
-    """第二个实例：不弹任何模态框，只写 show.request 请常驻实例打开/前置设置页。
-
-    写失败也静默退出（返回 0）：第二实例的目标只是「让用户看到已有实例的设置页」，
-    绝不能反过来用对话框/报错吓用户——1.2.14 的重复启动体验修复。
-    """
-    try:
-        SHOW_REQUEST_PATH.parent.mkdir(parents=True, exist_ok=True)
-        SHOW_REQUEST_PATH.write_text(time.strftime("%Y-%m-%dT%H:%M:%S\n"), encoding="utf-8")
+    """第二个实例：经模板 tray_kit 写 show.request，请常驻实例打开/前置设置页后静默退出。"""
+    if _tray_request_show_existing(
+        SHOW_REQUEST_PATH.parent,
+        payload=time.strftime("%Y-%m-%dT%H:%M:%S\n"),
+        log=log,
+    ):
         log(f"duplicate instance: asked the resident instance to show settings ({SHOW_REQUEST_PATH})")
-    except OSError as exc:
-        log(f"duplicate instance: cannot write {SHOW_REQUEST_PATH}: {exc}")
     return 0
 
 
 def consume_show_request() -> bool:
-    """常驻实例侧：消费 show.request → 前置/打开设置页；窗口不可用时退化为托盘气泡。"""
-    try:
-        if not SHOW_REQUEST_PATH.exists():
-            return False
-        SHOW_REQUEST_PATH.unlink()
-    except OSError as exc:  # noqa: BLE001 - 读不到就下一轮再看
-        log(f"show request unreadable: {exc}")
-        return False
-    log("settings requested by another instance")
-    window_available = False
-    try:
-        root = UI_HOST.get("root")
-        window_available = root is not None and bool(root.winfo_exists())
-    except Exception:  # noqa: BLE001
-        window_available = False
-    if window_available:
+    """常驻实例侧：经模板 tray_kit 消费 show.request，直接安全调起设置页，失败退化为托盘气泡。"""
+    def _on_show() -> None:
+        log("settings requested by another instance")
         try:
             show_settings()
-            return True
+            return
         except Exception as exc:  # noqa: BLE001 - 窗口打不开就退化为气泡
             log(f"show request: settings unavailable ({exc})")
-    try:
-        if TRAY_ICON is not None:
-            TRAY_ICON.notify(t("ReMe 助手已在运行"), t(APP_NAME))
-    except Exception:  # noqa: BLE001 - 气泡失败只能记日志
-        pass
-    return True
+        try:
+            if TRAY_ICON is not None:
+                TRAY_ICON.notify(t("ReMe 助手已在运行"), t(APP_NAME))
+        except Exception:  # noqa: BLE001 - 气泡失败只能记日志
+            pass
+
+    return _tray_consume_show_request(SHOW_REQUEST_PATH, _on_show, log=log)
 
 
 def quit_watch_loop() -> None:
@@ -7559,20 +7769,27 @@ def shutdown_tray(icon, *, claimed: bool = False, stop_reme: bool | None = None,
         "stopped" if stop_tunnels else "left running",
         "stopped" if stop_reme else "left running"))
 
-    def finish() -> None:
-        host = UI_HOST.get("root")
-        try:
-            if host is not None:
-                host.destroy()
-        except Exception:  # noqa: BLE001
-            pass
-        os._exit(0)   # Tk 解释器已关闭：直接退出，避开 Tcl 线程析构竞态
+    log("shutdown: requesting tray message-loop stop")
+    try:
+        icon.stop()
+    except Exception as exc:  # noqa: BLE001
+        log(f"shutdown: icon.stop failed: {exc}")
 
     if UI_HOST.get("root") is not None:
+        # 先等待托盘消息循环完成图标注销，再销毁 Tk 并退出，避免遗留系统托盘幽灵图标。
+        TRAY_LOOP_ENDED.wait(0.5)
+
+        def finish() -> None:
+            host = UI_HOST.get("root")
+            try:
+                if host is not None:
+                    host.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+            os._exit(0)   # Tk 解释器已关闭：直接退出，避开 Tcl 线程析构竞态
+
         ui_post(finish)
         log("shutdown: UI finish queued")
-    log("shutdown: requesting tray message-loop stop")
-    icon.stop()
 
 
 def confirm_quit_dialog() -> tuple[bool, bool, bool]:
@@ -7789,7 +8006,8 @@ def check_helper_update(force: bool = False) -> tuple[bool, str]:
     """
     result = update_helper.check_update(VERSION, force=force)
     if result["error"]:
-        HELPER_UPDATE_STATE.update(checked=True, latest="", newer=False, detail=result["error"])
+        # 网络瞬断等错误仅更新错误详情，不清零此前已发现的可用新版本状态。
+        HELPER_UPDATE_STATE.update(checked=True, detail=result["error"])
         return False, t("检查更新失败：") + result["error"]
     newer = result["newer"]
     HELPER_UPDATE_STATE.update(checked=True, latest=result["latest"], newer=newer, detail="")
@@ -8696,9 +8914,11 @@ def main() -> int:
     #     语义完全错位；
     #   * 必须在 pystray.Icon 构造**之前**——晚了就等于"窗口还没建"那段时间没有保护。
     # 句柄持有到进程结束（故意不 close）；拿不到只记日志放行（D3.2）；dev 态跳过。
+    clear_stale_show_request(SHOW_REQUEST_PATH.parent, log=log)
     hold_exe_delete_guard(log=log)
     autostart.migrate_autostart(log=log)
-    update_helper.sweep_stale_update_dirs()
+    temp_kit.sweep(log=log)
+    update_helper.sweep_stale_update_dirs(extra_dirs=[HELPER_UPDATE_STAGING])
     # 这两个是**快**的：本地健康探测与读配置。它们决定图标首帧和 setup() 里的
     # 「ReMe 启动后启动隧道」判断，所以留在同步路径上。
     refresh_service_state()
@@ -8747,7 +8967,11 @@ def main() -> int:
     # install_unique_tray_uid() 已证伪，不再调用（见它的 docstring）
     # 托盘窗口创建可能被受限环境拒绝（ChangeWindowMessageFilterEx → WinError 5）：
     # 失败换新 Icon 重试；最终失败抛 TrayStartupError，由 __main__ 转成可读弹窗。
-    _run_tray_with_retry(make_tray_icon, setup)
+    TRAY_LOOP_ENDED.clear()
+    try:
+        _run_tray_with_retry(make_tray_icon, setup)
+    finally:
+        TRAY_LOOP_ENDED.set()
     # 正常情况走不到这里（run() 一直循环到退出）。真出现了，说明消息循环已经结束、
     # 进程却还活着 —— 那就是「图标还在、点什么都没反应」的另一种成因。
     log("tray: message loop ended")

@@ -330,6 +330,19 @@ if not exist "%RELEASE_DIR%\README.zh-CN.md" (
   exit /b 1
 )
 copy /y LICENSE "%RELEASE_DIR%\LICENSE" >nul
+copy /y CHANGELOG.md "%RELEASE_DIR%\CHANGELOG.md" >nul
+if not exist "%RELEASE_DIR%\LICENSE" (
+  echo [ERROR] LICENSE was not copied into %RELEASE_DIR%.
+  if not defined NOPAUSE pause
+  call :drop_data_dir
+  exit /b 1
+)
+if not exist "%RELEASE_DIR%\CHANGELOG.md" (
+  echo [ERROR] CHANGELOG.md was not copied into %RELEASE_DIR%.
+  if not defined NOPAUSE pause
+  call :drop_data_dir
+  exit /b 1
+)
 xcopy /e /i /y "docs" "%RELEASE_DIR%\docs" >nul
 xcopy /e /i /y "skills" "%RELEASE_DIR%\skills" >nul
 if errorlevel 1 (

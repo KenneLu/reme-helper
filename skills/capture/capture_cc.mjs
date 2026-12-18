@@ -34,7 +34,7 @@
 // 运行时状态（水位线 / 锁 / 队列 / 日志）写在**本脚本同级的 bridge/ 目录**，
 // 所以脚本放在哪里都行；与 Codex 侧的 reme-bridge/ 完全隔离。
 
-import { readFile, writeFile, appendFile, readdir, mkdir, stat, rm } from 'node:fs/promises'
+import { readFile, writeFile, appendFile, readdir, mkdir, stat, rm, rename } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
@@ -60,6 +60,7 @@ const MCP_CONFIG_CANDIDATES = [
 ]
 
 const LOCK_STALE_MS = 5 * 60 * 1000   // 陈旧锁回收阈值：worker 正常几秒完成，auto_memory 单次可达两分钟
+const SUBMIT_TIMEOUT_MS = 120 * 1000  // 单次 REST 提交超时上限，避免网络挂死长期占锁
 const BATCH_MAX = 40                  // 单次提交的消息上限，超出的部分留给下一轮
 const TOOL_EXCERPT = 200              // 工具调用/结果的正文截断长度
 
@@ -252,12 +253,28 @@ async function appendQueue(path) {
   await appendFile(QUEUE_FILE, `${path}\n`, 'utf8')
 }
 
-/** 取出并清空队列（先清空再处理，避免处理期间新到的条目被覆盖）。 */
+/** 取出并原子消费队列：先改名再读取与删除，避免读后清空丢掉并发追加的新条目；兼容 Windows 偶发 EBUSY/EPERM。 */
 async function takeQueue() {
-  let text = ''
-  try { text = await readFile(QUEUE_FILE, 'utf8') } catch { return [] }
-  await writeFile(QUEUE_FILE, '', 'utf8')
-  return [...new Set(text.split('\n').map((s) => s.trim()).filter(Boolean))]
+  const inflight = `${QUEUE_FILE}.taking.${process.pid}.${Date.now()}`
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await rename(QUEUE_FILE, inflight)
+      break
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return []
+      if (err && (err.code === 'EBUSY' || err.code === 'EPERM') && attempt < 2) {
+        await new Promise((r) => setTimeout(r, 30 * (attempt + 1)))
+        continue
+      }
+      throw err
+    }
+  }
+  try {
+    const text = await readFile(inflight, 'utf8')
+    return [...new Set(text.split('\n').map((s) => s.trim()).filter(Boolean))]
+  } finally {
+    try { await rm(inflight, { force: true }) } catch { /* 忽略清理错误 */ }
+  }
 }
 
 /** 提交一批消息到 ReMe 的 REST Job API。成功必须同时满足 200 与 success:true。 */
@@ -267,6 +284,7 @@ async function submit(sessionId, messages) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ session_id: sessionId, messages, memory_hint: 'source: claude code session capture' }),
+    signal: AbortSignal.timeout(SUBMIT_TIMEOUT_MS),
   })
   const raw = await res.text()
   let parsed = null
@@ -333,6 +351,7 @@ async function runDrain() {
         const res = await handleOne(path, { max: BATCH_MAX }, state, { commit: true })
         await logLine(`worker ${res.kind} session=${res.sessionId || '-'} pending=${res.fresh || 0} sent=${res.batch || 0} msg=${res.answer || ''}`)
         if (res.kind === 'failed') await appendQueue(path)   // 交给下一轮重试
+        else if (res.kind === 'submitted' && (res.fresh || 0) > (res.batch || 0)) await appendQueue(path)
       } catch (err) {
         await logLine(`worker error path=${path} err=${err && err.message ? err.message : err}`)
         await appendQueue(path)

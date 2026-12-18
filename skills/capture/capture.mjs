@@ -19,7 +19,7 @@
 //
 // 环境变量：CODEX_HOME（默认 ~/.codex）、REME_URL（默认 http://127.0.0.1:2333）
 
-import { readFile, writeFile, appendFile, readdir, mkdir, stat, rm } from 'node:fs/promises'
+import { readFile, writeFile, appendFile, readdir, mkdir, stat, rm, rename } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
@@ -34,6 +34,7 @@ const QUEUE_FILE = join(BRIDGE_DIR, 'queue.txt')
 const LOG_FILE = join(BRIDGE_DIR, 'capture.log')
 const SESSIONS_DIR = join(CODEX_HOME, 'sessions')
 const LOCK_STALE_MS = 5 * 60 * 1000
+const SUBMIT_TIMEOUT_MS = 120 * 1000
 const NOISE_PREFIXES = [
   '<permissions instructions>', '<environment_context>', '<user_instructions>', '<turn_context>',
   '<recommended_plugins>',
@@ -175,12 +176,28 @@ async function appendQueue(path) {
   await appendFile(QUEUE_FILE, `${path}\n`, 'utf8')
 }
 
-/** 取出并清空队列（先清空再处理，避免处理期间新到的条目被覆盖）。 */
+/** 取出并原子消费队列：先改名再读取与删除，避免读后清空丢掉并发追加的新条目；兼容 Windows 偶发 EBUSY/EPERM。 */
 async function takeQueue() {
-  let text = ''
-  try { text = await readFile(QUEUE_FILE, 'utf8') } catch { return [] }
-  await writeFile(QUEUE_FILE, '', 'utf8')
-  return [...new Set(text.split('\n').map((s) => s.trim()).filter(Boolean))]
+  const inflight = `${QUEUE_FILE}.taking.${process.pid}.${Date.now()}`
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await rename(QUEUE_FILE, inflight)
+      break
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return []
+      if (err && (err.code === 'EBUSY' || err.code === 'EPERM') && attempt < 2) {
+        await new Promise((r) => setTimeout(r, 30 * (attempt + 1)))
+        continue
+      }
+      throw err
+    }
+  }
+  try {
+    const text = await readFile(inflight, 'utf8')
+    return [...new Set(text.split('\n').map((s) => s.trim()).filter(Boolean))]
+  } finally {
+    try { await rm(inflight, { force: true }) } catch { /* 忽略清理错误 */ }
+  }
 }
 
 function toRemeMessages(sessionId, batch, offset) {
@@ -199,7 +216,8 @@ async function submit(sessionId, messages) {
   const res = await fetch(`${endpoint}/auto_memory`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session_id: sessionId, messages, memory_hint: 'source: codex session capture' })
+    body: JSON.stringify({ session_id: sessionId, messages, memory_hint: 'source: codex session capture' }),
+    signal: AbortSignal.timeout(SUBMIT_TIMEOUT_MS),
   })
   const raw = await res.text()
   let parsed = null
@@ -240,10 +258,17 @@ async function handleOne(path, args, state, { commit }) {
     state.rollouts = disk.rollouts
     await saveState(disk)
   }
-  return { kind: result.ok ? 'submitted' : 'failed', count: messages.length, fresh: batch.length, sessionId, answer: result.answer }
+  return {
+    kind: result.ok ? 'submitted' : 'failed',
+    count: messages.length,
+    fresh: batch.length,
+    remaining: Math.max(0, fresh.length - batch.length),
+    sessionId,
+    answer: result.answer,
+  }
 }
 
-/** 队列消费：一次处理所有待捕获 transcript，失败的重新入队以便下次重试。 */
+/** 队列消费：一次处理所有待捕获 transcript，失败或单批截断后仍有剩余消息时重新入队。 */
 async function runDrain() {
   const got = await acquireLock()
   if (!got) { await logLine('drain: lock still busy after retries; queue kept for next run'); return 0 }
@@ -255,8 +280,9 @@ async function runDrain() {
     for (const path of paths) {
       try {
         const res = await handleOne(path, { max: 40, dryRun: false }, state, { commit: true })
-        await logLine(`worker ${res.kind} session=${res.sessionId || '-'} fresh=${res.fresh || 0} msg=${res.answer || ''}`)
+        await logLine(`worker ${res.kind} session=${res.sessionId || '-'} fresh=${res.fresh || 0} remaining=${res.remaining || 0} msg=${res.answer || ''}`)
         if (res.kind === 'failed') { failed++; await appendQueue(path) }
+        else if (res.kind === 'submitted' && (res.remaining || 0) > 0) { await appendQueue(path) }
       } catch (err) {
         failed++
         await appendQueue(path)

@@ -46,16 +46,23 @@ try:
               main.SHOW_REQUEST_PATH)
         check("second instance never shows a modal dialog", not modal_calls, modal_calls)
 
-        # ---------------- ② 常驻侧消费：删文件 + 打开设置页 ----------------
+        # ---------------- ② 常驻侧消费：删文件 + 打开设置页（含冷启动无 Tk 根窗） ----------------
         shown = []
         main.show_settings = lambda *args, **kwargs: shown.append(True)
+        # 冷启动尚未打开过设置页（UI_HOST["root"] 为 None）时，首次重复启动也必须能拉起设置页，
+        # 且不得在后台线程跨线程访问 root.winfo_exists()。
         main.UI_HOST.clear()
-        main.UI_HOST["root"] = type("FakeRoot", (), {"winfo_exists": lambda self: True})()
         consumed = main.consume_show_request()
-        check("resident consumes show.request", consumed is True)
+        check("resident consumes show.request on cold start (no Tk root yet)", consumed is True)
         check("show.request is deleted after consumption", not main.SHOW_REQUEST_PATH.exists())
-        check("resident opens the settings window", shown == [True], shown)
+        check("resident opens the settings window on cold start", shown == [True], shown)
         check("consume returns False when there is no request", main.consume_show_request() is False)
+
+        # 陈旧 show.request 在主实例启动拿到互斥体后会被 clear_stale_show_request 清理
+        main.SHOW_REQUEST_PATH.write_text("stale\n", encoding="utf-8")
+        cleared = main.clear_stale_show_request(main.SHOW_REQUEST_PATH.parent, log=lambda *a: None)
+        check("stale show.request cleared on startup",
+              cleared is True and not main.SHOW_REQUEST_PATH.exists())
 
         # ---------------- ③ 设置窗口不可用 → 托盘气泡兜底 ----------------
         class _FakeTray:

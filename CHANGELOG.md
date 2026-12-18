@@ -5,11 +5,12 @@
 
 ## Unreleased
 
-- **明文密钥彻底禁入 `config.json` 与原子持久化**：`load_config()`、`commit_draft()`、`save_config()` 与出厂配置模板均剥离 `llm.api_key` / `embedding.api_key`（密钥仅存 `.env`）；设置页改用独立脏标记追踪密钥输入，保存后输入框重置回定长占位符；`save_config()` 改为带锁自动建父目录与同目录临时文件 `os.replace` 原子落盘。
+- **明文密钥彻底禁入 `config.json` 与原子持久化**：`load_config()`、`commit_draft()`、`save_config()` 与出厂配置模板均剥离 `llm.api_key` / `embedding.api_key`（密钥仅存 `.env`）；设置页改用独立脏标记追踪密钥输入，保存后输入框重置回定长占位符；`save_config()` 改接 `template.config_kit.save_json_config` 实现带锁自动建父目录与同目录临时文件 `os.replace` 原子落盘，并在落盘前拦截任何明文 `api_key`。
 - **全功能模式遵循 MCP 暴露白名单**：`generate_full_config()` 读取并校验自定义 MCP 工具白名单后写入 `service.jobs`，与自定义模式保持一致。
-- **在线更新入口安全加固**：托盘菜单项、`run_helper_update()` 与 `--helper-update` 均校验打包态（源码态拒绝覆盖）；增加防重入锁、将缺失版本号时的更新检查迁出托盘回调线程，并在无托盘句柄选择立即更新时主动退出释放文件占用。
-- **退出确认框防超时擅自退出**：取消退出确认模态对话框的 60 秒固定超时、迁出托盘回调线程并防重复点击；`start_ui_thread()` 统一等待就绪事件，`ui_call()` 在 UI 线程不可用时快速失败触发无损放行。
-- **构建、CI、测试隔离与日志迁移**：修复 `scripts/build.bat` 测试失败未中止打包、清理退出后测试隔离环境变量、补充运行实例守卫与本地 OTA 校验、清理冻结 `--make-icon` 重复产物、去硬编码路径与全路径 PowerShell；CI 改为动态全跑 `tests/test_*.py` 并注入隔离目录；`seed_config()` 补调 `migrate_log_dir()` 自动迁移旧 `log\` 目录；移除过时文档并校准 README。
+- **在线更新入口安全加固**：托盘菜单项、`run_helper_update()` 与 `--helper-update` 均校验打包态（源码态拒绝覆盖）；增加防重入锁、将缺失版本号时的更新检查迁出托盘回调线程，检查失败时保留已发现的新版本状态，并在无托盘句柄选择立即更新时主动退出释放文件占用。
+- **退出确认框与后台状态机稳定性修复**：取消退出确认模态对话框的 60 秒固定超时、迁出托盘回调线程并防重复点击；`start_ui_thread()` 统一等待就绪事件；`shutdown_tray()` 先停止托盘并短暂等待消息循环退出再清理退出；`stop_service(only_attached=True)` 在托管进程存活但端口未就绪时仍终止进程树并关闭日志句柄；`refresh_service_state()` 避让启停过渡态并在托管进程退出后清理日志句柄；`monitor_loop()` 增加顶层异常兜底。
+- **SSH 隧道自愈、设置保存异步化与配置/捕获脚本加固**：`start_tunnel()` 失败清理不再清零 `TUNNEL_WANTED`，确认就绪后再登记连接状态，支持远端恢复后自动重连；设置页保存迁出界面线程并持 `ACTION_LOCK` 执行，单台远端不可达不再引发整批配置与服务回滚，回滚时同步重建旧模式配置；支持 `.venv` 与 `venv` 自动识别；保留用户显式清空的 `targets: []`；`write_env_values()` 拦截换行字符；`ssh_command()` 消除重复 `-p` 并在连接目标前补 `--`；三份捕获脚本改为原子改名消费队列、为 `fetch` 增加超时并在单批截断后重新入队剩余消息；补齐开机自启异常处理并移除冗余界面翻译分支。
+- **模板能力接线、构建、CI、测试隔离与文档整理**：参数卡补齐 `AUTOSTART_TARGET = "runtime"`；重复启动 `show.request` 改接模板 `tray_kit` 公共接口（修复冷启动首次双击无法唤出设置页及跨线程界面检查）；启动期接入 `temp_kit.sweep()` 与自定义更新暂存目录清理；`scripts/build.bat` 修复测试失败未中止打包、补齐发布根目录 `CHANGELOG.md` 与 `LICENSE`、运行实例守卫与本地 OTA 校验、`release.bat` 改为两步式版本解析；CI 改为动态全跑 `tests/test_*.py` 并注入隔离目录；`seed_config()` 补调 `migrate_log_dir()` 自动迁移旧 `log\` 目录；移除过时文档并校准 README。
 
 ## 1.2.27
 

@@ -892,5 +892,10 @@
  "reme_helper_startup_failed": "ReMe Helper - Startup Failed",
   "already_running_2": "ReMe Helper is already running",
   "source_mode_update_disabled": "Online self-update is disabled when running from source; use the packaged exe or update the repository manually",
-  "helper_update_already_running": "An update download is already in progress"
+  "helper_update_already_running": "An update download is already in progress",
+  "saving_in_progress": "Saving…",
+  "partial_tunnels_unconnected": "Some ssh tunnels failed to connect: ",
+  "autostart_enabled_notice": "Autostart enabled",
+  "autostart_disabled_notice": "Autostart disabled",
+  "autostart_toggle_failed": "Failed to update autostart; check the log"
 }

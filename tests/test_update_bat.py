@@ -27,6 +27,7 @@
 """
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import shutil
@@ -521,20 +522,44 @@ def main_test() -> int:
         check("no exe anywhere: nothing was started",
               not _wait_for(paths["install"] / "started-old.txt", 3.0))
 
-        # ---------- 铺设失败注入：INSTALL 位置不可用 ⇒ robocopy rc=16 ----------
+        # ---------- 快照失败注入：INSTALL 位置不可用 ⇒ 快照 rc=16，动手 /purge 前直接中止 ----------
         paths = _stage_root(root, install_as_file=True)
         _run_bat(root, paths)
+        snap_log = _read(paths["log"])
+        check("snapshot failure: marker written", paths["failed"].exists())
+        check("snapshot failure: log records SNAPSHOT FAILED rc=16 before purge",
+              "SNAPSHOT FAILED rc=16" in snap_log and "aborting before purge" in snap_log,
+              snap_log[-180:].replace("\n", " | "))
+        check("snapshot failure: never reported done", "[test] done" not in snap_log)
+        check("snapshot failure: did not start anything", not (paths["install"] / "probe.vbs").exists())
+        if paths["install"].is_file():
+            paths["install"].unlink()
+
+        # ---------- 铺设失败注入：快照成功，但 INSTALL 内文件只读共享锁定 ⇒ 铺设 rc>=8 → 回滚无 exe → :install_dead ----------
+        paths = _stage_root(root, install_exe=False)
+        locked_file = paths["install"] / "locked.bin"
+        locked_file.write_bytes(b"old-locked-data")
+        (paths["stage"] / "locked.bin").write_bytes(b"new-locked-data-longer")
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = ctypes.c_void_p
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        lock_handle = k32.CreateFileW(str(locked_file), 0x80000000, 1, None, 3, 0, None)
+        try:
+            _run_bat(root, paths)
+        finally:
+            if lock_handle and lock_handle != ctypes.c_void_p(-1).value:
+                k32.CloseHandle(lock_handle)
         dead_log = _read(paths["log"])
         check("copy failure: marker written", paths["failed"].exists())
-        check("copy failure: log records the failed rc", "INSTALL FAILED rc=16" in dead_log,
-              dead_log[-160:].replace("\n", " | "))
+        check("copy failure: log records INSTALL FAILED rc>=8",
+              bool(re.search(r"INSTALL FAILED rc=([89]|[1-9]\d+)", dead_log)),
+              dead_log[-180:].replace("\n", " | "))
         # 决策级证据（确定性）：失败分支**从未**走到 "done"（那是替换成功才有的行）
         check("copy failure: never reported done", "[test] done" not in dead_log)
         check("copy failure: restore could not produce an exe, last resort logged",
-              "RESTORE FAILED" in dead_log, dead_log[-160:].replace("\n", " | "))
+              "RESTORE FAILED" in dead_log, dead_log[-180:].replace("\n", " | "))
         check("copy failure: did not start anything", not (paths["install"] / "probe.vbs").exists())
-        # 修复③：install_dead 的"保留位置"必须**真实存在**（旧文案恒定打印 %SNAPSHOT%，
-        # 而在 move 之后 SNAPSHOT 早已不存在，等于把用户指向一个空路径）。
+        # install_dead 的"保留位置"必须**真实存在**（不能指向已被搬走的空路径）。
         kept = re.search(r"rollback copies kept at (.+)$", dead_log, re.M)
         named = [p for p in (kept.group(1).split() if kept else []) if os.path.isabs(p)]
         check("copy failure: kept-path report names only paths that exist",

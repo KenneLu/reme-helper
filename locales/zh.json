@@ -892,5 +892,10 @@
  "reme_helper_startup_failed": "ReMe 助手 启动失败",
   "already_running_2": "ReMe 助手已在运行",
   "source_mode_update_disabled": "源码运行模式不支持在线覆盖更新，请使用打包后的 exe 或手动拉取源码更新",
-  "helper_update_already_running": "更新下载正在进行中，请勿重复触发"
+  "helper_update_already_running": "更新下载正在进行中，请勿重复触发",
+  "saving_in_progress": "正在保存…",
+  "partial_tunnels_unconnected": "部分 ssh 隧道未连接：",
+  "autostart_enabled_notice": "已开启开机自启",
+  "autostart_disabled_notice": "已关闭开机自启",
+  "autostart_toggle_failed": "修改开机自启失败，请查看日志"
 }
