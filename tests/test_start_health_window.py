@@ -22,6 +22,9 @@ from pathlib import Path
 from conftest import TOOL  # noqa: E402, F401  (puts src/ on sys.path)
 import main  # noqa: E402
 
+main.CFG["ui_lang"] = "zh"
+main.i18n.init("zh")
+
 _PATCHED = (
     "validate_install", "mode_config_path", "reme_root", "reme_exe",
     "probe_health", "terminate_process_tree", "START_HEALTH_TIMEOUT",

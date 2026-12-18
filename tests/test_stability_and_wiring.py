@@ -14,6 +14,9 @@ import conftest  # noqa: E402, F401
 from _cleanup import scratch  # noqa: E402
 import main  # noqa: E402
 
+main.CFG["ui_lang"] = "zh"
+main.i18n.init("zh")
+
 FAILS: list[str] = []
 
 
@@ -642,4 +645,6 @@ finally:
     main.TUNNEL_STATE.update(_old_tunnels_ui)
 
 print("STABILITY AND WIRING TEST " + ("FAILED: " + ",".join(FAILS) if FAILS else "OK"), flush=True)
+main.close_settings_window()
+time.sleep(0.1)
 sys.exit(1 if FAILS else 0)

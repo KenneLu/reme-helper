@@ -15,6 +15,8 @@ import _baseline  # noqa: E402
 # 断言里「固定预设下不应有可回到基线的项」比对的是预设的公共参数；不钉死的话，
 # 本机 config.json 里调过的 llm 参数会让它一直判定为可恢复。理由见 _baseline。
 _baseline.pin_clean_baseline()
+main.CFG["ui_lang"] = "zh"
+main.i18n.init("zh")
 
 LOG_PATH = TOOL / "log" / "tests" / "settings-ui-test.log"
 LOG_PATH.parent.mkdir(parents=True, exist_ok=True)

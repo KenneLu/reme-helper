@@ -23,6 +23,10 @@ import sys
 from conftest import SRC_DIR, TOOL  # noqa: E402, F401  (puts src/ on sys.path)
 import main  # noqa: E402
 
+# 固定界面语言为中文，避免受运行环境语言或既有配置影响。
+main.CFG["ui_lang"] = "zh"
+main.i18n.init("zh")
+
 FAILS = []
 
 

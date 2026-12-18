@@ -38,6 +38,8 @@ def default_items():
 
 
 # ---------------- ① 中英文之间补空格 ----------------
+saved_lang_init = main.CFG.get("ui_lang")
+main.CFG["ui_lang"] = "zh"
 main.i18n_bridge.sync_lang("zh")
 joined = "\n".join(menu_texts())
 
@@ -126,7 +128,6 @@ except Exception as exc:  # noqa: BLE001
     check("ctypes dual-default probe", False, repr(exc))
 
 # ---------------- ④ English mode keeps the same two defaults ----------------
-saved_lang = main.CFG.get("ui_lang")
 main.CFG["ui_lang"] = "en"
 main.i18n_bridge.sync_lang("en")
 try:
@@ -135,8 +136,8 @@ try:
           main.build_menu()._primary_item.text == "Open ReMe Studio",
           main.build_menu()._primary_item.text)
 finally:
-    main.CFG["ui_lang"] = saved_lang if saved_lang is not None else "zh"
-    main.i18n_bridge.sync_lang("zh")
+    main.CFG["ui_lang"] = saved_lang_init if saved_lang_init is not None else "zh"
+    main.i18n_bridge.sync_lang(main.ui_lang())
 
 print("TRAY MENU TEST " + ("FAILED: " + ",".join(FAILS) if FAILS else "OK"), flush=True)
 sys.exit(1 if FAILS else 0)

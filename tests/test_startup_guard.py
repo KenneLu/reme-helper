@@ -15,6 +15,9 @@ from _cleanup import scratch  # noqa: E402  (temp_kit 薄封装)
 
 import main  # noqa: E402
 
+main.CFG["ui_lang"] = "zh"
+main.i18n.init("zh")
+
 FAILS = []
 
 
