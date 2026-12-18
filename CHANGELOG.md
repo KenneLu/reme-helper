@@ -3,6 +3,11 @@
 本工具的开发记录（中文）。面向使用者的入口文档见 [中文 README](README.zh-CN.md) / [English README](README.md)；
 把客户端接入 ReMe 的步骤见 `docs/zh/setup.md`（也可在应用里「阅读接入文档」）。
 
+## 1.2.29
+
+- **修复设置页「上次整理」把 18:00 主动兴趣刷新误报为做梦产物**：ReMe 0.4.1.13+ 起 `daily/*/interests.yaml` 由 `proactive_refresh` 管道独占（每天 18:00 定时写入），不再属于 Auto Dream；旧逻辑在 `last_dream_summary()` 中仍把 `daily/*/interests.yaml` 当成做梦产物，导致每天 18:03 后覆盖真实做梦日志并误报「来自 workspace 产物（日志中的记录更旧，应为外部服务所做）」。现改为仅以 Auto Dream 独占的检查点目录 `workspace/metadata/file_catalog/dream.jsonl.zst` 作为日志缺失或外部服务做梦时的兜底依据，彻底隔离 `interests.yaml` 与 `proactive.jsonl.zst`。
+- **修复长运行日志超过 20,000 行截断做梦记录并优化读取耗时**：`last_dream_summary()` 与 `dream_runs_from_log()` 改为按修改时间倒序流式扫描完整日志（默认不再按尾部 20,000 行截断，并在命中最新做梦记录后跳过早于该记录超过 1 天的历史日志），既避免长运行服务的健康检查日志把上次做梦记录顶出窗口，又将界面刷新读取耗时压至几十毫秒内；同步修正手动执行 `auto_dream` 确认弹窗及中英文词条中残留的 `interests.yaml` 表述。
+
 ## 1.2.28
 
 - **稳态健康监控防抖**：放宽稳态健康探测超时至 10 秒，并对已在线态增加连续 3 次失败防抖（单次成功即清零、进程退出或显式停服立即切换状态），解决高负载下 `/health_check` 慢响应引起的托盘图标反复闪烁。

@@ -23,6 +23,8 @@ import urllib.error
 import urllib.request
 import webbrowser
 import zipfile
+from collections import deque
+from collections.abc import Iterable
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, ttk
@@ -85,7 +87,7 @@ from PIL import Image, ImageDraw, ImageFont
 # 共享模板模块（来自 src/template/）：paths、log_kit、tray_kit、i18n、autostart、
 # update_helper、update_ui、temp_kit、tray_icons、tunnel_kit 均已接入使用；
 # 应用差异参数由 src/app_params.py 与 src/template/appconfig.py 维护。
-VERSION = "1.2.28"
+VERSION = "1.2.29"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DEFAULT_REME_ROOT = r"H:\Tools\ReMe"
 MODE_NAMES = {"minimal": "基础模式", "full": "全功能模式", "custom": "自定义模式"}
@@ -1413,7 +1415,7 @@ DREAM_SKIP_MARK = "skip no changed input"
 LOG_TIME_RE = re.compile(r"^(?P<when>\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})")
 
 
-def dream_runs_from_log(lines: list[str]) -> list[dict]:
+def dream_runs_from_log(lines: Iterable[str]) -> list[dict]:
     """Parse completed Auto Dream runs from one ReMe log file.
 
     ReMe returns ``Integrated N unit(s)`` as the job answer, but its logger emits
@@ -1440,6 +1442,8 @@ def dream_runs_from_log(lines: list[str]) -> list[dict]:
         return current
 
     for line in lines:
+        if "[Dream" not in line and "scan summary " not in line and DREAM_SKIP_MARK not in line:
+            continue
         if DREAM_START_RE.search(line):
             current = None
             ensure_run(line)
@@ -1470,47 +1474,79 @@ def dream_runs_from_log(lines: list[str]) -> list[dict]:
     return runs
 
 
-def last_dream_summary(max_files: int = 32, tail_lines: int = 20000) -> tuple[bool, str]:
-    """Summarise the most recent dream run (read-only, no service call).
+def last_dream_summary(max_files: int = 32, tail_lines: int | None = None) -> tuple[bool, str]:
+    """Summarise the most recent Auto Dream run (read-only, no service call).
 
-    Authority order (2026-09-18): the workspace's newest ``daily/*/interests.yaml``
-    is what every completing dream writes — including services helper did not
-    launch, whose logs may land somewhere we cannot see (a standalone service
-    dreamed at 03:22 while ``logs\\`` stayed silent, so the old log-only view
-    kept showing a stale record). The log scan adds per-run statistics but is
-    only trusted when it is at least as recent as the workspace write; a log-only
-    "skip" run still wins, because skipped dreams write no interests file.
+    Primary source is ReMe's logs (parsed by ``dream_runs_from_log``), which
+    carry the completion time, written node count, scanned/changed file counts,
+    skip reason, and failure details. Log files are streamed in full by default
+    (``tail_lines=None``) so long-running services with tens of thousands of
+    health-check lines do not truncate earlier dream records.
+
+    Workspace fallback uses Auto Dream's own checkpoint catalog
+    (``workspace/metadata/file_catalog/dream.jsonl.zst``), written exclusively
+    by ``dream_finish_step``. We deliberately do NOT inspect
+    ``daily/*/interests.yaml`` because modern ReMe owns that file in the
+    separate ``proactive_refresh`` pipeline (18:00 cron), not Auto Dream.
     """
     workspace_when = ""
     try:
-        interests = list((reme_root() / "workspace").glob("daily/*/interests.yaml"))
-        if interests:
-            newest = max(interests, key=lambda path: path.stat().st_mtime)
+        dream_catalog = reme_root() / "workspace" / "metadata" / "file_catalog" / "dream.jsonl.zst"
+        if dream_catalog.is_file():
             workspace_when = time.strftime(
-                "%Y-%m-%d %H:%M:%S", time.localtime(newest.stat().st_mtime))
+                "%Y-%m-%d %H:%M:%S", time.localtime(dream_catalog.stat().st_mtime))
     except OSError:
         workspace_when = ""
-
-    log_dir = reme_log_dir()
-    runs: list[dict] = []
-    if log_dir.is_dir():
-        try:
-            files = sorted((path for path in log_dir.glob("*.log")), key=lambda path: path.stat().st_mtime)
-        except OSError:
-            files = []
-        for path in files[-max_files:]:
-            try:
-                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-tail_lines:]
-                runs.extend(dream_runs_from_log(lines))
-            except OSError:
-                continue
-    state = max(runs, key=lambda item: str(item.get("when") or "")) if runs else None
 
     def _as_timestamp(text: str):
         try:
             return time.mktime(time.strptime(text, "%Y-%m-%d %H:%M:%S"))
         except (ValueError, TypeError):
             return None
+
+    log_dir = reme_log_dir()
+    runs: list[dict] = []
+    if log_dir.is_dir():
+        try:
+            files = sorted(
+                (path for path in log_dir.glob("*.log")),
+                key=lambda path: path.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            files = []
+        newest_ts: float | None = None
+        for path in files[:max_files]:
+            try:
+                file_mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            # Files are ordered newest-mtime first. Once we already found a completed
+            # dream run, older files whose mtime trails it by more than a day cannot
+            # contain a newer run (1-day slack covers clock skew and same-day dual logs).
+            if newest_ts is not None and file_mtime < newest_ts - 86400:
+                break
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as fh:
+                    lines_iter: Iterable[str] = (
+                        deque(fh, maxlen=tail_lines)
+                        if tail_lines is not None and tail_lines > 0
+                        else fh
+                    )
+                    file_runs = dream_runs_from_log(lines_iter)
+            except OSError:
+                continue
+            if file_runs:
+                runs.extend(file_runs)
+                for item in file_runs:
+                    ts = _as_timestamp(str(item.get("when") or ""))
+                    if ts is not None and (newest_ts is None or ts > newest_ts):
+                        newest_ts = ts
+    state = (
+        max(runs, key=lambda item: (str(item.get("when") or ""), item.get("changed") is not None))
+        if runs
+        else None
+    )
 
     ws_ts = _as_timestamp(workspace_when)
     log_ts = _as_timestamp(state.get("when", "")) if state else None
@@ -6468,7 +6504,7 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
         def run_dream_now() -> None:
             if not messagebox.askyesno(
                 APP_NAME,
-                "立即执行一次 auto_dream？\n\n会调用模型并修改 ReMe workspace（digest/ 与 interests.yaml）。",
+                "立即执行一次 auto_dream？\n\n会调用模型并修改 ReMe workspace（digest/）。",
                 parent=root,
             ):
                 return

@@ -442,7 +442,7 @@ prompt = main.reme_install_prompt(r"D:\X\ReMe")
 for needle in ('reme-ai[core]', "service.backend=http", "2333", r"D:\X\ReMe", "health_check"):
     assert needle in prompt, needle
 
-# 16) 从日志解析“上次整理结果”；workspace 产物为权威（外部服务的梦也能被看见），日志只作补充
+# 16) 从日志解析“上次整理结果”；只认 Auto Dream 自身的 dream.jsonl.zst 兜底，绝不误认 proactive 的 interests.yaml
 with scratch("reme-helper-tmp-") as temp:
     log_dir = main.Path(temp)
     original_reme_root = main.reme_root
@@ -490,15 +490,60 @@ with scratch("reme-helper-tmp-") as temp:
     )
     ok, detail = main.last_dream_summary()
     assert ok is False and "整理失败" in detail and "已整合 2" in detail and "失败 1" in detail, detail
-    main.reme_log_dir = lambda: log_dir / "missing"
-    # 日志缺失但 workspace 有产物：以 workspace 为权威——外部服务的梦必须被看见
+
+    # 回归：18:00 proactive_refresh 写 daily/*/interests.yaml 与 proactive.jsonl.zst 时，
+    # 不得把它们误判成做梦产物覆盖 12:00 的真实做梦日志
     ws_dir = main.Path(temp) / "ws"
-    (ws_dir / "workspace" / "daily" / "2026-01-03").mkdir(parents=True)
-    (ws_dir / "workspace" / "daily" / "2026-01-03" / "interests.yaml").write_text(
-        "date: '2026-01-03'\ntopics: []\n", encoding="utf-8")
+    (ws_dir / "workspace" / "daily" / "2026-01-04").mkdir(parents=True)
+    interests_file = ws_dir / "workspace" / "daily" / "2026-01-04" / "interests.yaml"
+    interests_file.write_text("date: '2026-01-04'\ntopics: []\n", encoding="utf-8")
+    catalog_dir = ws_dir / "workspace" / "metadata" / "file_catalog"
+    catalog_dir.mkdir(parents=True)
+    proactive_cat = catalog_dir / "proactive.jsonl.zst"
+    proactive_cat.write_bytes(b"proactive")
+    dream_cat = catalog_dir / "dream.jsonl.zst"
+    dream_cat.write_bytes(b"dream")
+    ts_noon = main.time.mktime(main.time.strptime("2026-01-04 12:06:43", "%Y-%m-%d %H:%M:%S"))
+    ts_proactive = main.time.mktime(main.time.strptime("2026-01-04 18:03:04", "%Y-%m-%d %H:%M:%S"))
+    main.os.utime(dream_cat, (ts_noon, ts_noon))
+    main.os.utime(interests_file, (ts_proactive, ts_proactive))
+    main.os.utime(proactive_cat, (ts_proactive, ts_proactive))
+    # 同时验证超过 20000 行健康检查日志时不会截断顶部做梦记录
+    long_log = log_dir / "reme-20260104.log"
+    long_log.write_text(
+        "2026-01-04 12:00:00 | INFO | extract.py:98 | execute | [DreamExtractStep] start date=2026-01-04 "
+        "dates=2026-01-03,2026-01-04 scan_days=2 max_units=5 hint=False\n"
+        "2026-01-04 12:00:01 | INFO | extract.py:133 | execute | [DreamExtractStep] scan summary existing=23 indexed=0 "
+        "changed=23 unchanged=0 deleted=0\n"
+        "2026-01-04 12:06:43 | INFO | integrate.py:267 | _finish | [DreamIntegrateStep] "
+        "finish success=True integrated=5 failed=0\n"
+        "2026-01-04 12:06:43 | INFO | finish.py:73 | execute | [DreamFinishStep] "
+        "finish success=True checkpointed=1 failed_units=0 errors=0\n"
+        + ("2026-01-04 15:00:00 | INFO | health_check.py:201 | execute | [HealthCheckStep] healthy\n" * 22000),
+        encoding="utf-8",
+    )
     main.reme_root = lambda: ws_dir
     ok, detail = main.last_dream_summary()
-    assert ok is True and "来自 workspace 产物" in detail and "日志缺失" in detail, detail
+    assert ok is True, detail
+    assert "2026-01-04 12:06:43" in detail and "写入 5 个节点" in detail and "扫描 23 个文件" in detail, detail
+    assert "18:03" not in detail and "来自 workspace 产物" not in detail, detail
+
+    # 外部服务确实做了梦并刷新了 dream.jsonl.zst（比日志新超过 5 分钟）：切到 workspace 产物兜底
+    ts_external = main.time.mktime(main.time.strptime("2026-01-04 20:30:00", "%Y-%m-%d %H:%M:%S"))
+    main.os.utime(dream_cat, (ts_external, ts_external))
+    ok, detail = main.last_dream_summary()
+    assert ok is True and "2026-01-04 20:30:00" in detail and "来自 workspace 产物" in detail and "外部服务" in detail, detail
+
+    # 日志缺失但 dream.jsonl.zst 存在：仍能看到外部服务的做梦时间
+    main.reme_log_dir = lambda: log_dir / "missing"
+    ok, detail = main.last_dream_summary()
+    assert ok is True and "2026-01-04 20:30:00" in detail and "来自 workspace 产物" in detail and "日志缺失" in detail, detail
+
+    # 日志缺失且没有 dream.jsonl.zst，仅有 interests.yaml / proactive.jsonl.zst：不得误报做梦
+    dream_cat.unlink()
+    ok, detail = main.last_dream_summary()
+    assert ok is False and "还没有整理记录" in detail, detail
+
     # workspace 也没有任何产物：如实报“还没有整理记录”
     main.reme_root = lambda: empty_ws
     ok, detail = main.last_dream_summary()

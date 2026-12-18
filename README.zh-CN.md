@@ -107,7 +107,7 @@ release.bat        :: 打 v<版本> 标签并推送，由 CI 产出 zip
 ```
 
 `src/` 存放应用源码，`tests/` 存放测试脚本（构建与 CI 均自动运行全部 `tests/test_*.py`），`scripts/` 存放构建脚本与发布配置生成器，`docs/` 存放应用运行时读取的文档。
-版本号统一维护在 `src/main.py` 的 `VERSION` 中（当前 `1.2.28`），发布目录名与 git 标签均由此生成；推送 `v*` 标签后由 CI 从干净检出构建正式发布包。历次改动见 [CHANGELOG.md](CHANGELOG.md)。
+版本号统一维护在 `src/main.py` 的 `VERSION` 中（当前 `1.2.29`），发布目录名与 git 标签均由此生成；推送 `v*` 标签后由 CI 从干净检出构建正式发布包。历次改动见 [CHANGELOG.md](CHANGELOG.md)。
 
 **共享模板与 ReMe 适配**：`src/template/` 是指向共享工具模板的 git submodule（已接入 `paths`、`config_kit`、`log_kit`、`tray_kit`、`i18n`、`autostart`、`update_helper`、`update_ui`、`temp_kit`、`tray_icons`、`tunnel_kit`），全新克隆仓库需使用 `git clone --recurse-submodules`。工具专有参数集中在 `src/app_params.py` 中，当前适配的 ReMe 版本为 `0.4.2.3`（覆盖 45 项 job 表、`codex_app_server` 组件、`agent_wrapper.codex` 扩展与 `agentscope` 依赖版本）。本地构建会在目标目录与正在运行的实例目录重合时中止以防覆盖；`release/` 目录属于本地构建产物，不提交入库。
 
