@@ -25,7 +25,7 @@ This document is about one thing only: connecting clients to ReMe. It is not abo
 | `<DSH_HOME>` `<DSH_PROFILE>` | DSH home and profile (only if DSH is installed) | `%USERPROFILE%\.dsh` on Windows; `web` for the Web UI |
 | `<SRC_DIR>` | Scratch source directory (for the DSH source build) | your choice |
 | `<VM_HOST>` `<VM_USER>` | Address and user of the second Linux machine (skip if none) | your environment |
-| `<REMOTE_PORT>` | Tunnel port on the Linux side | reme-helper's VM target settings, e.g. `22333` |
+| `<REMOTE_PORT>` | Tunnel port on the Linux side | reme-helper's VM target settings, e.g. `22333` (powered by Windows OpenSSH; click "Discover SSH Hosts…" in Settings or the tray "ssh targets" submenu to import from `~/.ssh/config`) |
 
 **Prerequisites depend on what you want — not all of them are required**:
 

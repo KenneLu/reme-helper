@@ -148,15 +148,31 @@ _saved_t = (
 try:
     class _DeadProc:
         pid = 99991
+        returncode = 1
+        stderr = None
 
         def poll(self):
             return 1
 
+        def terminate(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 1
+
     class _AliveProc:
         pid = 99992
+        returncode = None
+        stderr = None
 
         def poll(self):
             return None
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
 
     _saw_proc_during_probe = []
 
@@ -173,6 +189,7 @@ try:
     main.TUNNEL_PROCS.clear()
     main.TUNNEL_STATE.clear()
     main.CFG["targets"] = [_t_target]
+    main.TUNNEL_MANAGER.sync_targets([_t_target])
 
     # (a) 连接失败时保留 TUNNEL_WANTED=True，且未探测成功前不登记 TUNNEL_PROCS
     main.subprocess.Popen = lambda *_a, **_k: _DeadProc()
@@ -185,10 +202,13 @@ try:
           not any(_saw_proc_during_probe) and _t_key not in main.TUNNEL_PROCS,
           (_saw_proc_during_probe, main.TUNNEL_PROCS))
 
-    # (b) VM 恢复后下一轮 refresh_tunnels 自动拉回
-    probe_seq = iter([False, True])
+    # (b) 达到防抖与退避窗口后，VM 恢复时 refresh_tunnels 自动拉回并登记 TUNNEL_STATE / TUNNEL_PROCS
+    probe_seq = iter([False, True, True])
     main.subprocess.Popen = lambda *_a, **_k: _AliveProc()
     main.probe_tunnel = lambda _t: next(probe_seq, True)
+    _runner = main.TUNNEL_MANAGER._runners[_t_key]
+    _runner.fail_streak = _runner.params["confirm_n"] - 1
+    _runner.last_action = 0.001
     main.refresh_tunnels()
     check("refresh_tunnels auto-recovers tunnel once VM is back",
           main.TUNNEL_STATE.get(_t_key) is True and _t_key in main.TUNNEL_PROCS,
@@ -197,6 +217,7 @@ finally:
     (main.probe_health, main.probe_tunnel, main.subprocess.Popen,
      main.terminate_process_tree, main.notify, main.refresh_tray_icon,
      main.service_up, main.CFG["targets"]) = _saved_t
+    main.TUNNEL_MANAGER.sync_targets(main.CFG.get("targets", []))
     main.TUNNEL_WANTED.clear()
     main.TUNNEL_PROCS.clear()
     main.TUNNEL_STATE.clear()
@@ -505,8 +526,13 @@ try:
                     st_after["discard_button"],
                     st_after["save_button_text"],
                 )
-                done_a.set()
-                root.after(20, api["close"])
+                def _finish_a():
+                    try:
+                        api["close"]()
+                    finally:
+                        done_a.set()
+
+                root.after(20, _finish_a)
 
             root.after(100, _step1)
 
@@ -582,8 +608,13 @@ try:
                 if (api["saving"]() or not dlg_b["errors"]) and retries < 100:
                     root.after(30, lambda: _step2_wait(retries + 1))
                     return
-                done_b.set()
-                root.after(20, api["close"])
+                def _finish_b():
+                    try:
+                        api["close"]()
+                    finally:
+                        done_b.set()
+
+                root.after(20, _finish_b)
 
             root.after(100, _step1)
 
@@ -620,8 +651,13 @@ try:
                 if (api["saving"]() or not dlg_c["errors"]) and retries < 100:
                     root.after(30, lambda: _step2_wait(retries + 1))
                     return
-                done_c.set()
-                root.after(20, api["close"])
+                def _finish_c():
+                    try:
+                        api["close"]()
+                    finally:
+                        done_c.set()
+
+                root.after(20, _finish_c)
 
             root.after(100, _step1)
 

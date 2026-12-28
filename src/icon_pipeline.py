@@ -6,6 +6,7 @@ make_icon/make_taskbar_icon/icon_font 逐字节等价迁移（坐标全按比例
 exe/taskbar ico 仍由 main.py --make-icon（write_app_icon）调用本件产出。
 """
 from PIL import Image, ImageDraw, ImageFont
+from template.icons import draw_tunnel_badge
 
 
 def icon_font(size: int):
@@ -21,7 +22,7 @@ def icon_font(size: int):
 
 
 def make_icon(running: bool = True, tunnels: bool = False, size: int = 64) -> Image.Image:
-    """状态托盘图标：圆底 + 「R」+ 可选隧道点（4 形态全量图的唯一来源）。"""
+    """状态托盘图标：圆底 + 「R」+ 可选隧道角标（复用 template.icons.draw_tunnel_badge 原分辨率叠绘）。"""
     image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
     color = "#26a269" if running else "#6c757d"
@@ -34,9 +35,7 @@ def make_icon(running: bool = True, tunnels: bool = False, size: int = 64) -> Im
     draw.text(((size - (right - left)) / 2 - left, (size - (bottom - top)) / 2 - top),
               "R", font=font, fill="white")
     if tunnels:
-        dot = max(4, round(size * 0.26))
-        draw.ellipse((size - dot - 1, size - dot - 1, size - 1, size - 1),
-                     fill="#f5c211", outline="#ffffff", width=max(1, round(size * 0.03)))
+        image = draw_tunnel_badge(image)
     return image
 
 

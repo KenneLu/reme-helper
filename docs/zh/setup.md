@@ -22,7 +22,7 @@
 | `<DSH_HOME>` `<DSH_PROFILE>` | DSH 主目录与 profile（装了 DSH 才用） | Windows 默认 `%USERPROFILE%\.dsh`，Web 界面用 `web` |
 | `<SRC_DIR>` | 临时源码目录（DSH 源码构建用） | 自选 |
 | `<VM_HOST>` `<VM_USER>` | 第二台 Linux 机器的地址与用户名（没有就跳过） | 你的环境 |
-| `<REMOTE_PORT>` | Linux 机器侧的隧道端口 | reme-helper 的 VM 目标设置，例如 `22333` |
+| `<REMOTE_PORT>` | Linux 机器侧的隧道端口 | reme-helper 的 VM 目标设置，例如 `22333`（基于 Windows OpenSSH，可在设置页「ssh 隧道目标」或托盘「ssh 目标」中点击「发现 SSH 主机…」直接从 `~/.ssh/config` 导入） |
 
 **前置条件按你要的能力定，不必全部满足**：
 

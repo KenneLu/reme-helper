@@ -32,10 +32,13 @@ Start, stop and restart the ReMe service, and see whether it is healthy, from th
 
 ### VM tunnels
 
-Named SSH reverse-tunnel targets, each with its own VM-side port, so a VM reaches the same ReMe instance.
-Tunnels that drop are reconnected; tunnels you stop stay stopped. Choose a status refresh interval from 20
-seconds to one hour in the tray (five minutes by default). Connect/disconnect transitions generate events,
-and the yellow status dot means at least one tunnel is online.
+Named SSH reverse-tunnel targets powered by Windows OpenSSH (`template.tunnel_kit` + `template.tunnel_ui`),
+each with its own VM-side port so a VM reaches the same ReMe instance. Supports one-click host discovery and
+import from `~/.ssh/config` (with parallel passwordless reachability checks), `~/.ssh` / OpenSSH Agent key
+scanning, inline connect/disconnect in Settings, probe-first auto-adoption, and backoff auto-reconnect.
+Choose a status refresh interval from 20 seconds to one hour in the tray (five minutes by default).
+Connect/disconnect transitions generate notifications, and the native-resolution yellow status badge means at
+least one tunnel is online.
 
 ## What it connects
 
@@ -126,7 +129,7 @@ release.bat        :: tag v<version> and push; CI publishes the zip
 
 `src/` holds the application, `tests/` the test suites (all `tests/test_*.py` run automatically before packaging),
 `scripts/` the build and the release-config generator, and `docs/` the documentation the app reads at runtime.
-The version lives in `src/main.py` (`VERSION`, currently `1.2.29`) — the single source of truth for the app,
+The version lives in `src/main.py` (`VERSION`, currently `1.2.30`) — the single source of truth for the app,
 the release folder name, and the git tag; pushing a `v*` tag triggers CI to publish a release. See
 [CHANGELOG.md](CHANGELOG.md) for version history.
 

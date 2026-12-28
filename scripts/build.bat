@@ -300,7 +300,9 @@ rem dropped as well.
   --collect-all tkinter ^
   --collect-all yaml ^
   --hidden-import pystray ^
-  --hidden-import PIL.ImageDraw
+  --hidden-import PIL.ImageDraw ^
+  --hidden-import template.tunnel_kit ^
+  --hidden-import template.tunnel_ui
 if errorlevel 1 (
   echo [ERROR] PyInstaller failed.
   if not defined NOPAUSE pause

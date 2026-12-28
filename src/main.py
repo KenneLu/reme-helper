@@ -43,7 +43,8 @@ from template import update_ui  # noqa: F402  统一更新弹窗（进度/立即
 from template import config_kit  # noqa: F402  原子 JSON 配置持久化与密钥守卫
 from template import temp_kit  # noqa: F402  临时目录/崩溃日志标准件（logs\crash\；不可写时兜底 %TEMP%\<APP_ID>\crash\）
 from template.tray_icons import tray_icons
-from template.tunnel_kit import tunnel_kit  # noqa: F402  ：隧道参数正本
+from template.tunnel_kit import tunnel_kit  # noqa: F402  ：OpenSSH 隧道编排正本
+from template import tunnel_ui  # noqa: F402  ：统一 OpenSSH 隧道设置页、发现弹窗与托盘子菜单
 from template import log_kit as _log_kit  # noqa: F402  log_kit 模块（读 LAST_INIT_ERROR；1.0.5 起初始化失败在模板层静默）
 from template.log_kit import make_logger  # noqa: F402  log_kit 日志（模板正本 1.0.5：named logger + 闭包；log 为 print 形态/可变参数）
 from template.paths import (  # noqa: F402  paths 路径与数据区（模板正本 1.1.4：四区 + _CONFIG/_DATA_DIR env + exe-delete-guard）
@@ -85,9 +86,9 @@ from PIL import Image, ImageDraw, ImageFont
 
 
 # 共享模板模块（来自 src/template/）：paths、log_kit、tray_kit、i18n、autostart、
-# update_helper、update_ui、temp_kit、tray_icons、tunnel_kit 均已接入使用；
+# update_helper、update_ui、temp_kit、tray_icons、tunnel_kit、tunnel_ui、icons 均已接入使用；
 # 应用差异参数由 src/app_params.py 与 src/template/appconfig.py 维护。
-VERSION = "1.2.29"
+VERSION = "1.2.30"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DEFAULT_REME_ROOT = r"H:\Tools\ReMe"
 MODE_NAMES = {"minimal": "基础模式", "full": "全功能模式", "custom": "自定义模式"}
@@ -2745,6 +2746,7 @@ AUX_WINDOWS: list = []   # 非设置的辅助窗口（路径指引 / 说明文�
 GUIDE_WINDOW: dict = {"win": None}   # 「路径与入口」窗口：语言一变就整体重建
 TUNNEL_PROCS: dict[str, subprocess.Popen] = {}
 TUNNEL_STATE: dict[str, bool] = {}
+TUNNEL_TAB_REF: dict = {"tab": None}
 # 窗口图标句柄与 DPI 缓存：句柄交给窗口后不能再释放，引用留着防止被回收。
 WINDOW_ICON_HANDLES: list = []
 WINDOW_DPI: dict = {"value": 0}
@@ -3394,42 +3396,27 @@ def switch_mode(mode: str) -> tuple[bool, str]:
 
 
 def target_key(target: dict) -> str:
-    return f"{target.get('user','')}@{target.get('host','')}:{target.get('port',22)}:{target.get('remote_port',22333)}"
+    return tunnel_kit.target_key(target, default_remote_port=22333)
 
 
 def target_connection(target: dict) -> str:
-    return f"{target['user']}@{target['host']}" if target.get("user") else target["host"]
+    return tunnel_kit.target_connection(target)
 
 
 def ssh_command(target: dict, remote_command: str | None = None) -> list[str]:
-    command = [
-        "ssh",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=8",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-    ]
-    if target.get("key"):
-        command += ["-i", str(Path(target["key"]).expanduser())]
-    if remote_command is None:
-        # 长连接参数段来自 tunnel_kit（已包含 -p）；在目标主机前插入 "--" 防止选项注入。
-        reverse_args = tunnel_kit.build_reverse_args(
-            {"host": target_connection(target), "port": target.get("port", 22),
-             "remote_port": int(target.get("remote_port", 22333)),
-             "local_host": "127.0.0.1", "local_port": 2333},
-            remote_bind="127.0.0.1")
-        command += [*reverse_args[:-1], "--", reverse_args[-1]]
-    else:
-        command += ["-p", str(target.get("port", 22)), "--", target_connection(target), remote_command]
-    return command
+    return tunnel_kit.build_ssh_command(
+        target,
+        2333,
+        remote_command,
+        default_remote_port=22333,
+        remote_bind="127.0.0.1",
+    )
 
 
 def probe_tunnel(target: dict) -> bool:
     remote = (
         f"curl -sf --max-time 5 -H 'Content-Type: application/json' -d '{{}}' "
-        f"http://127.0.0.1:{int(target.get('remote_port',22333))}/health_check"
+        f"http://127.0.0.1:{int(target.get('remote_port', 22333))}/health_check"
     )
     try:
         result = subprocess.run(
@@ -3440,6 +3427,7 @@ def probe_tunnel(target: dict) -> bool:
             text=True,
             encoding="utf-8",
             errors="replace",
+            close_fds=True,
             creationflags=CREATE_NO_WINDOW,
             timeout=15,
         )
@@ -3448,12 +3436,96 @@ def probe_tunnel(target: dict) -> bool:
         return False
 
 
+def _sync_tunnel_mirrors() -> None:
+    """将 TUNNEL_MANAGER 内部状态镜像同步到模块级字典，兼容既有状态读取与单测。"""
+    with TUNNEL_MANAGER._lock:
+        states = {k: bool(v.get("connected", False)) for k, v in TUNNEL_MANAGER._states.items()}
+        wanted = {k: bool(v) for k, v in TUNNEL_MANAGER._wanted.items()}
+        procs = {
+            k: runner.proc
+            for k, runner in TUNNEL_MANAGER._runners.items()
+            if runner.state == tunnel_kit.STATE_OWNED and runner.proc is not None and runner.proc.poll() is None
+        }
+    TUNNEL_STATE.clear()
+    TUNNEL_STATE.update(states)
+    TUNNEL_WANTED.clear()
+    TUNNEL_WANTED.update(wanted)
+    TUNNEL_PROCS.clear()
+    TUNNEL_PROCS.update(procs)
+
+
+def _schedule_tunnel_tab_status_refresh() -> None:
+    tab = TUNNEL_TAB_REF.get("tab")
+    if tab is None:
+        return
+
+    def _do_refresh() -> None:
+        cur = TUNNEL_TAB_REF.get("tab")
+        if cur is None:
+            return
+        try:
+            if cur.winfo_exists():
+                cur.refresh_status_only()
+        except tk.TclError:
+            pass
+
+    if in_ui_thread():
+        _do_refresh()
+    elif UI_HOST.get("root") is not None:
+        ui_post(_do_refresh)
+
+
+def _on_tunnel_manager_change(_summary: dict) -> None:
+    _sync_tunnel_mirrors()
+    refresh_tray_icon()
+    if "MENU_DIRTY" in globals():
+        MENU_DIRTY["dirty"] = True
+    _schedule_tunnel_tab_status_refresh()
+
+
+def _on_tunnel_manager_transition(target: dict, connected: bool, _detail: str) -> None:
+    refresh_tray_icon()
+    if not SHUTDOWN_STARTED.is_set() and not STOP_EVENT.is_set():
+        status = "已连接" if connected else "已断开"
+        notify(f"{target.get('name') or target.get('host') or 'VM'} 隧道{status}")
+
+
+def _ensure_tunnel_manager_synced() -> None:
+    targets = CFG.get("targets", [])
+    if TUNNEL_MANAGER._targets != targets:
+        TUNNEL_MANAGER.sync_targets(targets)
+
+
+TUNNEL_MANAGER = tunnel_kit.TunnelManager(
+    local_port_getter=lambda: 2333,
+    default_local_port=2333,
+    default_remote_port=22333,
+    health_path="/health_check",
+    health_expected='"success":true',
+    health_method="POST",
+    health_body="{}",
+    remote_bind="127.0.0.1",
+    local_health_fn=lambda _lp: bool(service_up()),
+    remote_probe_fn=lambda t, _lp: bool(probe_tunnel(t)),
+    on_change=_on_tunnel_manager_change,
+    on_transition=_on_tunnel_manager_transition,
+    lang="en" if str(CFG.get("ui_lang") or "zh").lower().startswith("en") else "zh",
+    log=log,
+)
+TUNNEL_MANAGER.sync_targets(CFG.get("targets", []))
+
+
 def set_tunnel_state(target: dict, connected: bool, *, announce: bool = True) -> None:
     """Publish one tunnel state transition to every user-visible status channel."""
     key = target_key(target)
     previous = bool(TUNNEL_STATE.get(key, False))
     connected = bool(connected)
     TUNNEL_STATE[key] = connected
+    with TUNNEL_MANAGER._lock:
+        if key in TUNNEL_MANAGER._states:
+            TUNNEL_MANAGER._states[key]["connected"] = connected
+            if not connected:
+                TUNNEL_MANAGER._states[key]["state"] = tunnel_kit.STATE_NONE
     if previous == connected:
         return
     refresh_tray_icon()
@@ -3464,140 +3536,58 @@ def set_tunnel_state(target: dict, connected: bool, *, announce: bool = True) ->
 
 def start_tunnel(target: dict) -> tuple[bool, str]:
     key = target_key(target)
+    name = target.get("name") or target.get("host") or "VM"
     if STOP_EVENT.is_set():
-        return False, f"应用正在退出，已取消启动 {target['name']} 隧道"
-    if not probe_health(MONITOR_PROBE_TIMEOUT):
-        return False, "ReMe 尚未运行"
-    TUNNEL_WANTED[key] = True
-    if probe_tunnel(target):
-        set_tunnel_state(target, True)
-        return True, f"{target['name']} 隧道已经连接"
-    stop_tunnel(target, clear_wanted=False)
-    try:
-        process = subprocess.Popen(
-            ssh_command(target),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=CREATE_NO_WINDOW,
-        )
-    except OSError as exc:
-        return False, f"SSH 启动失败：{exc}"
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline and process.poll() is None:
-        if STOP_EVENT.is_set():
-            if process.poll() is None:
-                terminate_process_tree(process.pid)
-            stop_tunnel(target, clear_wanted=False)
-            return False, f"应用正在退出，已取消启动 {target['name']} 隧道"
-        if probe_tunnel(target):
-            TUNNEL_PROCS[key] = process
-            set_tunnel_state(target, True)
-            log(f"tunnel started target={key} pid={process.pid}")
-            return True, f"{target['name']} 隧道已连接"
-        time.sleep(1)
-    if process.poll() is None:
-        terminate_process_tree(process.pid)
-    # 连接失败仅清理本次进程，保留 TUNNEL_WANTED，确保 VM 恢复后由健康检查自动重连。
-    stop_tunnel(target, clear_wanted=False)
-    return False, f"{target['name']} 隧道连接失败，请检查 SSH 密钥和 VM"
+        return False, f"应用正在退出，已取消启动 {name} 隧道"
+    _ensure_tunnel_manager_synced()
+    TUNNEL_MANAGER.set_language(ui_lang())
+    ok, detail = TUNNEL_MANAGER.connect_target(target, wait_verify_s=5.0, announce=True)
+    _sync_tunnel_mirrors()
+    if ok:
+        log(f"tunnel started target={key}")
+    return ok, detail
 
 
-def stop_tunnel(target: dict, clear_wanted: bool = True) -> None:
-    """停止隧道；用户主动停止时清除 TUNNEL_WANTED，失败清理时可传 clear_wanted=False 保留自愈意图。"""
-    key = target_key(target)
-    if clear_wanted:
-        TUNNEL_WANTED[key] = False
-    process = TUNNEL_PROCS.pop(key, None)
-    if process and process.poll() is None:
-        terminate_process_tree(process.pid)
-    mapping = f"127.0.0.1:{int(target.get('remote_port',22333))}:127.0.0.1:2333"
-    connection = target_connection(target)
-    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
-        try:
-            command = " ".join(proc.info.get("cmdline") or [])
-            if mapping in command and connection in command and (proc.info.get("name") or "").lower().startswith("ssh"):
-                terminate_process_tree(proc.pid)
-        except (psutil.Error, OSError):
-            continue
-    set_tunnel_state(target, False)
+def stop_tunnel(target: dict, clear_wanted: bool = True, stop_adopted: bool = True) -> None:
+    """停止隧道；用户主动停止时清除自愈意图，并按逐参数精确签名补停收养态进程。"""
+    _ensure_tunnel_manager_synced()
+    TUNNEL_MANAGER.disconnect_target(
+        target,
+        stop_adopted=stop_adopted,
+        clear_wanted=clear_wanted,
+        announce=True,
+    )
+    _sync_tunnel_mirrors()
 
 
 def start_all_tunnels() -> tuple[bool, str]:
-    targets = [target for target in CFG["targets"] if target.get("enabled", True)]
-    if not targets:
-        return False, "没有启用的 ssh 目标"
-    failures = []
-    for target in targets:
-        ok, detail = start_tunnel(target)
-        if not ok:
-            failures.append(detail)
-    return (not failures), ("全部隧道已连接" if not failures else "；".join(failures))
+    _ensure_tunnel_manager_synced()
+    TUNNEL_MANAGER.set_language(ui_lang())
+    ok, detail = TUNNEL_MANAGER.connect_all_enabled()
+    _sync_tunnel_mirrors()
+    return ok, detail
 
 
 def stop_all_tunnels() -> tuple[bool, str]:
-    for target in CFG.get("targets", []):
-        stop_tunnel(target)
+    _ensure_tunnel_manager_synced()
+    TUNNEL_MANAGER.disconnect_all(stop_adopted=True)
+    _sync_tunnel_mirrors()
     return True, "ssh 隧道已停止"
 
 
 def refresh_tunnels() -> None:
-    """每轮健康检查调用：更新隧道状态，并把掉线的隧道拉回来。
-
-    以前这里只**看**状态，于是有两种情况会让隧道一直是断的：
-    ① ssh 进程中途消失（网络抖动、VM 重启、被系统回收）；
-    ② 工具启动时 ReMe 已经在跑 —— ``start_service`` 会提前返回，挂在它后面的
-       「启动隧道」分支根本不执行，「ReMe 启动后启动隧道」这个勾选项等于失效，
-       用户得自己去托盘点一次。
-
-    现在用 TUNNEL_WANTED 记住「这条隧道应该是连着的」：首次（由 seed_tunnels_wanted
-    按配置播种）或掉线之后，只要 ReMe 健康就接回去。用户手动停过的隧道不会被自动拉起。
-
-    **手上没有 ssh 句柄不等于隧道断了**：句柄只记录本进程自己拉起的进程，复用上一轮运行
-    留下的转发（或本进程重启后仍在的 ssh）时它是空的。以前这里先无条件写 False，于是每一轮
-    都先报「隧道已断开」、再在 start_tunnel 里探测成功报「隧道已连接」，两个气泡成对刷屏。
-    现在改成先探测再改状态：真的断了才写 False，活着就只是把状态确认一遍。
-    """
-    for target in CFG.get("targets", []):
-        key = target_key(target)
-        process = TUNNEL_PROCS.get(key)
-        if process and process.poll() is None:
-            set_tunnel_state(target, True)
-            continue
-        if process:
-            TUNNEL_PROCS.pop(key, None)
-        if not target.get("enabled", True):
-            set_tunnel_state(target, False)
-            continue
-        wanted = bool(TUNNEL_WANTED.get(key, False))
-        was_up = bool(TUNNEL_STATE.get(key, False))
-        if not wanted and not was_up:
-            set_tunnel_state(target, False)
-            continue
-        if not service_up():
-            # ReMe 不在，转发过去也没有意义；等 ReMe 回来再按 TUNNEL_WANTED 接回。
-            set_tunnel_state(target, False)
-            continue
-        # 它此前是连着的（或用户要求它连着）：交给 start_tunnel 先探测再决定。
-        # 探测通过时它只把状态确认一遍（同一状态不弹气泡），真的断了才会 stop + 重建；
-        # 因此「稳定连着」的隧道不会再出现每轮一次的「已断开 → 已连接」。
-        TUNNEL_WANTED[key] = True
-        connected_before = bool(TUNNEL_STATE.get(key, False))
-        ok, detail = start_tunnel(target)
-        if not ok or bool(TUNNEL_STATE.get(key, False)) != connected_before:
-            log(f"tunnel auto-reconnect target={key} ok={ok} detail={detail}")
+    """每轮健康检查调用：委托 TUNNEL_MANAGER 执行先收养后自愈的防抖退避巡检。"""
+    _ensure_tunnel_manager_synced()
+    TUNNEL_MANAGER.set_language(ui_lang())
+    TUNNEL_MANAGER.probe_and_heal_once(auto_heal=True, announce=True)
+    _sync_tunnel_mirrors()
 
 
 def seed_tunnels_wanted() -> None:
-    """启动时按配置播种「这些隧道应该连着」。
-
-    只有打开了「ReMe 启动后启动隧道」才播种；用户随后在托盘里单独停掉某条隧道，
-    stop_tunnel 会把该目标的标记清掉，不会被这里重新拉起。
-    """
-    wanted = bool(CFG.get("start_tunnels_with_reme"))
-    for target in CFG.get("targets", []):
-        if target.get("enabled", True):
-            TUNNEL_WANTED[target_key(target)] = wanted
+    """启动时按配置播种自愈在线意图（用户手动停过的目标不会被自动重拉）。"""
+    _ensure_tunnel_manager_synced()
+    TUNNEL_MANAGER.seed_wanted(bool(CFG.get("start_tunnels_with_reme")))
+    _sync_tunnel_mirrors()
 
 
 def notify(message: str) -> None:
@@ -4010,11 +4000,21 @@ def toggle_start_on_launch(_icon, _item) -> None:
         refresh_tray_menu()
 
 
-def toggle_tunnels_on_start(_icon, _item) -> None:
-    CFG["start_tunnels_with_reme"] = not CFG.get("start_tunnels_with_reme", False)
+def _set_start_tunnels_with_reme(enabled: bool) -> None:
+    CFG["start_tunnels_with_reme"] = bool(enabled)
     save_config()
+    _ensure_tunnel_manager_synced()
+    TUNNEL_MANAGER.seed_wanted(bool(enabled))
+    _sync_tunnel_mirrors()
+    TUNNEL_MANAGER.wake()
+    MONITOR_WAKE_EVENT.set()
     if TRAY_ICON:
-        refresh_tray_menu()
+        refresh_tray_menu(force=True)
+    _schedule_tunnel_tab_status_refresh()
+
+
+def toggle_tunnels_on_start(_icon, _item) -> None:
+    _set_start_tunnels_with_reme(not CFG.get("start_tunnels_with_reme", False))
 
 
 def set_probe_interval(seconds: int) -> None:
@@ -4048,32 +4048,17 @@ def build_probe_interval_menu() -> pystray.Menu:
 
 
 def scan_local_keys() -> list[str]:
-    ssh_dir = Path.home() / ".ssh"
-    names = ("id_ed25519", "id_rsa", "id_ecdsa", "id_ed25519_opencodex_helper")
-    return [str(ssh_dir / name) for name in names if (ssh_dir / name).is_file()]
+    return tunnel_kit.scan_local_keys()
 
 
 def target_has_key(target: dict) -> bool:
-    configured = str(target.get("key") or "").strip()
-    return Path(configured).expanduser().is_file() if configured else bool(scan_local_keys())
+    return tunnel_kit.target_has_key(target)
 
 
 def validate_targets(targets: list[dict]) -> None:
-    seen = set()
-    for target in targets:
-        if not str(target.get("host") or "").strip():
-            raise ValueError("ssh 目标的主机 / IP 不能为空")
-        for field, default in (("port", 22), ("remote_port", 22333)):
-            try:
-                target[field] = int(target.get(field, default))
-            except (TypeError, ValueError) as exc:
-                raise ValueError("SSH 端口和 VM 映射端口必须是数字") from exc
-            if not 1 <= target[field] <= 65535:
-                raise ValueError("端口必须在1到65535之间")
-        identity = (str(target["host"]).lower(), target["port"], target["remote_port"])
-        if identity in seen:
-            raise ValueError("同一 ssh 目标不能重复使用同一个映射端口")
-        seen.add(identity)
+    normalized = tunnel_kit.validate_targets(targets, default_remote_port=22333, lang=ui_lang())
+    for raw, norm in zip(targets, normalized):
+        raw.update(norm)
 
 
 def edit_target_dialog(parent, target: dict | None = None) -> dict | None:
@@ -4260,18 +4245,90 @@ def rescan_keys(_icon=None, _item=None) -> None:
     refresh_tray_menu()
 
 
+def _tunnel_theme_colors() -> dict[str, str]:
+    return {
+        "muted": THEME["muted"],
+        "ok": THEME["ok"],
+        "error": THEME["err"],
+        "warn": THEME["warn"],
+        "accent": THEME["link"],
+        "offline": THEME["muted"],
+    }
+
+
+def _open_discover_ssh_hosts_ui() -> None:
+    tab = TUNNEL_TAB_REF.get("tab")
+    if tab is not None:
+        try:
+            if tab.winfo_exists():
+                show_settings()
+                tab.open_discover_dialog()
+                return
+        except tk.TclError:
+            pass
+    parent = ui_parent()
+    if parent is None:
+        return
+    _ensure_tunnel_manager_synced()
+    TUNNEL_MANAGER.set_language(ui_lang())
+    current_targets = deep_copy(CFG.get("targets", []))
+    outcome = tunnel_ui.run_discover_hosts_dialog(
+        parent,
+        tunnel_manager=TUNNEL_MANAGER,
+        existing_targets=current_targets,
+        default_remote_port=22333,
+        on_ui_post=ui_post,
+        on_apply_icon=apply_window_icon,
+        theme_colors=_tunnel_theme_colors(),
+        lang=ui_lang(),
+    )
+    if not outcome:
+        return
+    selected = outcome.get("imported") or []
+    connect_now = bool(outcome.get("connect_now", True))
+    merged, added = tunnel_ui.merge_discovered_targets(
+        current_targets,
+        selected,
+        default_remote_port=22333,
+    )
+    if not added:
+        return
+    CFG["targets"] = deep_copy(merged)
+    save_config()
+    TUNNEL_MANAGER.sync_targets(CFG["targets"])
+    TUNNEL_MANAGER.seed_wanted(bool(CFG.get("start_tunnels_with_reme")))
+    _sync_tunnel_mirrors()
+    TUNNEL_MANAGER.wake()
+    MONITOR_WAKE_EVENT.set()
+    if TRAY_ICON:
+        refresh_tray_menu(force=True)
+    if connect_now:
+        def _connect_added() -> None:
+            for entry in added:
+                ok, detail = TUNNEL_MANAGER.connect_target(entry)
+                if not ok:
+                    notify(f"{entry.get('name') or entry.get('host')}: {detail}")
+            _sync_tunnel_mirrors()
+
+        threading.Thread(target=_connect_added, name="reme-discover-connect", daemon=True).start()
+
+
 def build_targets_menu() -> pystray.Menu:
-    items = [pystray.MenuItem(lambda _item, t=target: target_line(t), toggle_target(target),
-                              checked=lambda _item, t=target: bool(t.get("enabled", True)))
-             for target in CFG.get("targets", [])]
-    if items:
-        items.append(pystray.Menu.SEPARATOR)
-    items.extend((
-        pystray.MenuItem(menu_text("＋ 添加目标…"), add_target),
-        pystray.MenuItem(menu_text("✎ 编辑目标…"), edit_target),
-        pystray.MenuItem(menu_text("－ 删除目标…"), delete_target),
-        pystray.MenuItem(menu_text("重新扫描本机密钥"), rescan_keys),
-    ))
+    _ensure_tunnel_manager_synced()
+    TUNNEL_MANAGER.set_language(ui_lang())
+    items = tunnel_ui.build_tunnel_menu_items(
+        pystray_mod=pystray,
+        tunnel_manager=TUNNEL_MANAGER,
+        get_targets=lambda: CFG.get("targets", []),
+        get_auto_connect=lambda: bool(CFG.get("start_tunnels_with_reme")),
+        on_toggle_auto_connect=_set_start_tunnels_with_reme,
+        get_probe_interval=None,
+        on_set_probe_interval=None,
+        on_discover_hosts=lambda: ui_post(_open_discover_ssh_hosts_ui),
+        on_open_settings=lambda: show_settings(),
+        on_notify=notify,
+        lang=ui_lang(),
+    )
     return pystray.Menu(*items)
 
 
@@ -4432,6 +4489,8 @@ def _configure_styles(style, palette_name: str = "") -> None:
                     troughcolor=bg, focuscolor=THEME["sel_bg"],
                     selectbackground=THEME["sel_bg"], selectforeground=text_color)
     style.configure("TFrame", background=bg)
+    style.configure("TLabelframe", background=bg, bordercolor=border, lightcolor=border, darkcolor=border)
+    style.configure("TLabelframe.Label", background=bg, foreground=text_color, font=FONT_BOLD)
     style.configure("TLabel", background=bg, foreground=text_color)
     style.configure("TButton", font=FONT_UI, background=panel, foreground=text_color, bordercolor=border,
                     lightcolor=panel, darkcolor=panel, focuscolor=THEME["sel_bg"], padding=(8, 4))
@@ -4622,6 +4681,8 @@ def translate_tree(widget) -> None:
     """
     if ui_lang() == "zh":
         return
+    if isinstance(widget, tunnel_ui.TunnelTabFrame):
+        return
     try:
         cls = widget.winfo_class()
     except tk.TclError:
@@ -4669,6 +4730,7 @@ messagebox = _TranslatedMessageBox()
 def set_language(lang: str, reopen: bool = True) -> None:
     """Switch UI language, persist it, and rebuild the console so the change is visible."""
     CFG["ui_lang"] = "en" if str(lang).lower().startswith("en") else "zh"
+    TUNNEL_MANAGER.set_language(ui_lang())
     save_config()
     if TRAY_ICON:
         TRAY_ICON.title = t(APP_NAME)   # 托盘悬浮提示也跟着换
@@ -5595,101 +5657,95 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
                                  wraplength=760, justify="left")
         feature_note.grid(row=row_index, column=0, columnspan=6, sticky="w", pady=(12, 0))
 
-        # ================= 7. ssh 隧道 =================
+        # ================= 7. ssh 隧道（复用 template.tunnel_ui.TunnelTabFrame，即时生效） =================
         vm_holder = section(7, "ssh 隧道目标", "把 Windows 上的 ReMe 反向映射给虚拟机内的 Agent。")
         targets_data = deep_copy(CFG.get("targets", []))
-        columns = ("enabled", "name", "connection", "remote_port", "key")
-        tree = ttk.Treeview(vm_holder, columns=columns, show="headings", height=4, selectmode="browse")
-        headings = {"enabled": "启用", "name": "名称", "connection": "SSH 连接", "remote_port": "VM 映射端口", "key": "密钥"}
-        widths = {"enabled": 55, "name": 150, "connection": 280, "remote_port": 110, "key": 240}
-        for key in columns:
-            tree.heading(key, text=t(headings[key]))
-            tree.column(key, width=widths[key], anchor="w")
-        tree.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(4, 0))
-        vm_buttons = ttk.Frame(vm_holder)
-        vm_buttons.grid(row=1, column=0, columnspan=3, sticky="w", pady=(8, 4))
+        _ensure_tunnel_manager_synced()
+        TUNNEL_MANAGER.set_language(ui_lang())
 
-        def refresh_target_tree():
-            tree.delete(*tree.get_children())
-            for index, item in enumerate(targets_data):
-                connection = f"{item.get('user')}@{item.get('host')}:{item.get('port', 22)}"
-                key = str(item.get("key") or "")
-                key_text = Path(key).name if key else ("~/.ssh（已发现）" if scan_local_keys() else "默认 ~/.ssh")
-                tree.insert("", "end", iid=str(index),
-                            values=(t("是") if item.get("enabled", True) else t("否"),
-                                    item.get("name", "VM"), connection,
-                                    item.get("remote_port", 22333), t(key_text)))
+        def _save_tunnel_targets_now(new_targets: list[dict]) -> None:
+            copied = deep_copy(new_targets)
+            CFG["targets"] = deep_copy(copied)
+            targets_data.clear()
+            targets_data.extend(deep_copy(copied))
+            saved_snapshot[0]["targets"] = deep_copy(copied)
+            save_config()
+            TUNNEL_MANAGER.sync_targets(CFG["targets"])
+            TUNNEL_MANAGER.seed_wanted(bool(CFG.get("start_tunnels_with_reme")))
+            _sync_tunnel_mirrors()
+            TUNNEL_MANAGER.wake()
+            MONITOR_WAKE_EVENT.set()
+            if TRAY_ICON:
+                refresh_tray_menu()
+            refresh_state()
 
-        def selected_index():
-            selection = tree.selection()
-            return int(selection[0]) if selection else None
+        def _set_tunnel_auto_now(enabled: bool) -> None:
+            _set_start_tunnels_with_reme(enabled)
+            saved_snapshot[0]["start_tunnels_with_reme"] = bool(enabled)
 
-        def add_vm():
-            candidate = edit_target_dialog(root)
-            if candidate:
-                try:
-                    validate_targets(targets_data + [candidate])
-                    targets_data.append(candidate)
-                    refresh_target_tree()
-                    refresh_state()
-                except ValueError as exc:
-                    messagebox.showerror(APP_NAME, str(exc), parent=root)
+        tunnel_tab = tunnel_ui.TunnelTabFrame(
+            vm_holder,
+            tunnel_manager=TUNNEL_MANAGER,
+            get_targets=lambda: CFG.get("targets", []),
+            on_save_targets=_save_tunnel_targets_now,
+            default_remote_port=22333,
+            get_auto_connect=lambda: bool(CFG.get("start_tunnels_with_reme")),
+            on_set_auto_connect=_set_tunnel_auto_now,
+            get_probe_interval=lambda: int(CFG.get("probe_interval_sec", 300)),
+            on_set_probe_interval=set_probe_interval,
+            on_status=lambda msg: toast(msg),
+            on_ui_post=ui_post,
+            on_apply_icon=apply_window_icon,
+            theme_colors=_tunnel_theme_colors(),
+            lang=ui_lang(),
+            interval_choices=tuple(sec for sec, _lbl in PROBE_INTERVAL_CHOICES),
+        )
+        tunnel_tab.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(4, 2))
+        TUNNEL_TAB_REF["tab"] = tunnel_tab
 
-        def edit_vm():
-            index = selected_index()
-            if index is None:
-                messagebox.showinfo(APP_NAME, "请先选择一个 ssh 目标", parent=root)
+        def _apply_tunnel_tab_theme() -> None:
+            try:
+                if tunnel_tab.winfo_exists():
+                    tunnel_tab.apply_theme_colors(_tunnel_theme_colors())
+            except tk.TclError:
+                pass
+
+        THEME_HOOKS.append(_apply_tunnel_tab_theme)
+
+        def _cleanup_tunnel_tab(event) -> None:
+            if event.widget is not root:
                 return
-            candidate = edit_target_dialog(root, targets_data[index])
-            if candidate:
-                proposed = targets_data[:index] + [candidate] + targets_data[index + 1:]
+            if TUNNEL_TAB_REF.get("tab") is tunnel_tab:
+                TUNNEL_TAB_REF["tab"] = None
+            if _apply_tunnel_tab_theme in THEME_HOOKS:
+                THEME_HOOKS.remove(_apply_tunnel_tab_theme)
+            for _attr in (
+                "name_var", "user_var", "host_var", "ssh_port_var", "remote_port_var",
+                "key_var", "enabled_var", "auto_connect_var", "interval_var",
+                "keys_summary_var", "detail_var",
+                "get_targets", "on_save_targets", "get_auto_connect", "on_set_auto_connect",
+                "get_probe_interval", "on_set_probe_interval", "on_status", "on_ui_post", "on_apply_icon",
+            ):
                 try:
-                    validate_targets(proposed)
-                    targets_data[index] = candidate
-                    refresh_target_tree()
-                    refresh_state()
-                except ValueError as exc:
-                    messagebox.showerror(APP_NAME, str(exc), parent=root)
+                    setattr(tunnel_tab, _attr, None)
+                except Exception:
+                    pass
 
-        def delete_vm():
-            index = selected_index()
-            if index is None:
-                messagebox.showinfo(APP_NAME, "请先选择一个 ssh 目标", parent=root)
-                return
-            if messagebox.askyesno(APP_NAME, f"确定删除 {targets_data[index]['name']}？", parent=root):
-                targets_data.pop(index)
-                refresh_target_tree()
-                refresh_state()
+        root.bind("<Destroy>", _cleanup_tunnel_tab, add="+")
 
-        add_button = ttk.Button(vm_buttons, text="添加…", command=add_vm)
-        add_button.pack(side="left")
-        edit_button = ttk.Button(vm_buttons, text="编辑…", command=edit_vm)
-        edit_button.pack(side="left", padx=(6, 0))
-        delete_button = ttk.Button(vm_buttons, text="删除", command=delete_vm)
-        delete_button.pack(side="left", padx=(6, 0))
-        scan_button = ttk.Button(
-            vm_buttons, text="扫描密钥…",
-            command=lambda: (refresh_target_tree(),
-                             messagebox.showinfo(APP_NAME, "本机 SSH 密钥扫描完成", parent=root)))
-        scan_button.pack(side="left", padx=(6, 0))
-        Tooltip(add_button, "添加一个 ssh 目标；需要填写 SSH 用户名、主机、端口。")
-        Tooltip(edit_button, "编辑选中的 ssh 目标（先在上表里选中一行）。")
-        Tooltip(delete_button, "删除选中的 ssh 目标（不影响虚拟机本身）。")
-        Tooltip(scan_button, "重新扫描本机 ~/.ssh 下可用的私钥，并刷新上表“密钥”列。")
-        ttk.Label(vm_buttons, text="添加/编辑/删除作用于上表选中的那一行",
-                  font=FONT_HINT, foreground=THEME["muted"]).pack(side="left", padx=(12, 0))
+        def refresh_target_tree() -> None:
+            tunnel_tab.refresh()
 
         def vm_button_fit() -> dict:
             """Whether each VM button is wide enough for its label (layout regression guard)."""
             import tkinter.font as tkfont
             font = tkfont.Font(font=FONT_UI)
             report = {}
-            for widget in (add_button, edit_button, delete_button, scan_button):
+            for widget in (tunnel_tab.btn_add, tunnel_tab.btn_discover, tunnel_tab.btn_delete,
+                           tunnel_tab.btn_probe, tunnel_tab.btn_scan_keys):
                 label = str(widget.cget("text"))
                 report[label] = [int(widget.winfo_reqwidth()), int(font.measure(label) + 22)]
             return report
-
-        refresh_target_tree()
 
         # ================= 底部固定栏 =================
         buttons = ttk.Frame(root)
@@ -6333,6 +6389,7 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
                 PENDING_THEME["dirty"] = False
                 apply_theme()
                 restyle_widgets(root)
+            _apply_tunnel_tab_theme()
             theme_button.configure(text=t("深色") if theme_name() == "light" else t("浅色"))
             apply_widgets()
             refresh_state()
@@ -6557,8 +6614,10 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
             pending = changed_items()
             if not pending:
                 return
+            non_empty_targets = [item for item in CFG.get("targets", []) if str(item.get("host") or "").strip()]
             try:
-                validate_targets(targets_data)
+                if non_empty_targets:
+                    validate_targets(deep_copy(non_empty_targets))
             except ValueError as exc:
                 messagebox.showerror(APP_NAME, str(exc), parent=root)
                 return
@@ -6606,7 +6665,7 @@ def build_console(host, autoclose_ms: int | None = None, harness=None) -> None:
                         _strip_secret_fields(CFG)
                         CFG["pipeline"] = deep_copy(draft_snap["pipeline"])
                         CFG["expose"] = deep_copy(draft_snap["expose"])
-                        CFG["targets"] = deep_copy(targets_snap)
+                        CFG["targets"] = deep_copy(old_cfg.get("targets", targets_snap))
                         env_updates = _compute_env_updates(draft_snap, llm_key_text, emb_key_text)
                         if env_updates:
                             env_written = True
@@ -7332,12 +7391,15 @@ def menu_refresh_loop() -> None:
 def tray_signature() -> tuple:
     """菜单上会显示出来的状态；只有它变了才值得重画菜单。"""
     state = state_copy()
-    targets = CFG.get("targets", [])
-    connected = sum(1 for target in targets
-                    if target.get("enabled", True) and TUNNEL_STATE.get(target_key(target)))
-    return (state.get("phase"), bool(state.get("healthy")), connected, len(targets),
+    _ensure_tunnel_manager_synced()
+    tunnel_sig = tunnel_ui.menu_signature_part(
+        TUNNEL_MANAGER,
+        auto_connect=bool(CFG.get("start_tunnels_with_reme")),
+        probe_interval=int(CFG.get("probe_interval_sec", 300)),
+    )
+    return (state.get("phase"), bool(state.get("healthy")), tunnel_sig,
             reme_installed(), reme_versions().get("reme-ai", ""), theme_name(), ui_lang(),
-            bool(CFG.get("start_tunnels_with_reme")), bool(CFG.get("start_on_launch")),
+            bool(CFG.get("start_on_launch")),
             # 更新状态必须进签名：否则后台查到新版后，「下载并更新」要等别的状态变化才亮
             bool(HELPER_UPDATE_STATE.get("newer")), str(HELPER_UPDATE_STATE.get("latest") or ""))
 
@@ -7391,9 +7453,6 @@ def build_menu() -> pystray.Menu:
         studio_item,
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(menu_text("ssh 目标"), build_targets_menu()),
-        pystray.MenuItem(menu_text("启动全部 ssh 隧道"), lambda _icon, _item: run_action(start_all_tunnels, notify_result=False), enabled=lambda _item: service_is_healthy()),
-        pystray.MenuItem(menu_text("停止全部 ssh 隧道"), lambda _icon, _item: run_action(stop_all_tunnels, notify_result=False)),
-        pystray.MenuItem(menu_text("ReMe 启动后启动隧道"), toggle_tunnels_on_start, checked=lambda _item: bool(CFG.get("start_tunnels_with_reme"))),
         pystray.Menu.SEPARATOR,
         # 配置都在设置里改，托盘不再堆一排「打开本地文件」：常用的 workspace 留一个，
         # 其余（目录 / .env / 官方 default / 当前配置 / 日志 / 说明）收进「打开指引」。
@@ -8382,7 +8441,8 @@ def release_check() -> int:
         personal = [entry for entry in targets
                     if entry.get("host") not in ("", "192.168.1.100") or entry.get("user") not in ("", "ubuntu")]
         checks.append(("no personal targets", not personal))
-        checks.append(("no autostart", not CFG.get("start_on_launch") and not autostart.is_autostart_enabled()))
+        # 校验出厂模板不默认开启随启动项（不查本机 HKCU\Run，避免开发机日常开启自启误伤发布自检）。
+        checks.append(("no autostart", not CFG.get("start_on_launch") and not CFG.get("autostart") and not CFG.get("start_tunnels_with_reme")))
         checks.append(("probe not remembered",
                        not CFG["llm"].get("probe_ok") and not CFG["embedding"].get("probe_ok")))
         checks.append(("icon asset", icon_path() is not None))

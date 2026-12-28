@@ -53,11 +53,22 @@ for old in GLUED:
 
 SPACED = (
     "启动 ReMe", "停止 ReMe", "重启 ReMe", "打开 ReMe Studio",
-    "启动全部 ssh 隧道", "停止全部 ssh 隧道", "ReMe 启动后启动隧道",
-    "启动工具时启动 ReMe", "ReMe 设置…",
+    "ssh 目标", "启动工具时启动 ReMe", "ReMe 设置…",
 )
 for new in SPACED:
     check("spaced text present: %s" % new, new in joined)
+
+# 统一 OpenSSH 隧道子菜单收敛校验：原顶层 3 项已收进「ssh 目标」子菜单，且不重复放「巡检间隔」
+target_sub = next((it.submenu for it in menu_items() if str(it.text) == "ssh 目标"), None)
+sub_texts = [str(it.text) for it in (target_sub.items if target_sub else []) if getattr(it, "text", None)]
+check("ssh 目标 submenu present with unified OpenSSH entries",
+      target_sub is not None
+      and "全部连接" in sub_texts
+      and "全部断开" in sub_texts
+      and "启动时自动连接隧道" in sub_texts
+      and "发现本机 SSH 主机…" in sub_texts
+      and "巡检间隔" not in sub_texts,
+      sub_texts)
 
 check("status row spaced", "ReMe 状态：" in joined)
 check("ReMe version row spaced", "ReMe 版本：" in joined)

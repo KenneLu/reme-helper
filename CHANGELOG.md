@@ -3,6 +3,12 @@
 本工具的开发记录（中文）。面向使用者的入口文档见 [中文 README](README.zh-CN.md) / [English README](README.md)；
 把客户端接入 ReMe 的步骤见 `docs/zh/setup.md`（也可在应用里「阅读接入文档」）。
 
+## 1.2.30
+
+- **统一 OpenSSH 反向隧道编排与主机发现导入（接入 `diy-tool-kit v1.0.1`）**：升级 `src/template` 借条至 `diy-tool-kit v1.0.1`（`tunnel_kit 0.4.0` / `tunnel_ui 1.1.0` / `icons 2.2.0`），将多目标 SSH 反向隧道收敛至 `TunnelManager`（全路径系统 `ssh.exe`、`POST /health_check` 远端链路探活、防抖与指数退避自愈、逐参数精确匹配停止收养隧道及 `stderr` 首行错误采集），支持扫描 `~/.ssh` 私钥与 OpenSSH Agent，并新增从 `~/.ssh/config` 自动发现、并发免密测试与一键导入可连接主机能力。
+- **设置页第 7 节嵌入统一 `TunnelTabFrame` 与托盘子菜单收敛**：设置页「ssh 隧道目标」改为直接内嵌 `tunnel_ui.TunnelTabFrame`（6 列状态/密钥总览表、工具条新增「发现 SSH 主机…」与「立即检测」、双列内联编辑与即时连断，改动即时生效无需重启 ReMe 服务，并原生适配深/浅色主题与中英双语，关闭窗口时在 UI 线程清理 `tk.Variable` 引用杜绝退出析构竞态）；托盘「ssh 目标」子菜单切换为 `tunnel_ui.build_tunnel_menu_items` 并收敛原顶层 3 项隧道操作（保留「ReMe 设置…」与「打开 ReMe Studio」双默认粗体项及顶层「状态刷新间隔」），托盘签名并入 `menu_signature_part`。
+- **原分辨率 16px–64px 托盘状态图与右下角隧道角标**：`src/icon_pipeline.py` 与 `src/app_params.py` 切换为 2 参尺寸感知绘制器 + `template.icons.tunnel_badge_artist` / `draw_tunnel_badge`，在 16px–64px 原分辨率绘制清晰「R」字形与高对比亮黄白边右下角角标并重生成全套 `resources/icons/` 状态帧；同步更新 `docs/{zh,en}/setup.md`、双语 README 与全套回归单测。
+
 ## 1.2.29
 
 - **修复设置页「上次整理」把 18:00 主动兴趣刷新误报为做梦产物**：ReMe 0.4.1.13+ 起 `daily/*/interests.yaml` 由 `proactive_refresh` 管道独占（每天 18:00 定时写入），不再属于 Auto Dream；旧逻辑在 `last_dream_summary()` 中仍把 `daily/*/interests.yaml` 当成做梦产物，导致每天 18:03 后覆盖真实做梦日志并误报「来自 workspace 产物（日志中的记录更旧，应为外部服务所做）」。现改为仅以 Auto Dream 独占的检查点目录 `workspace/metadata/file_catalog/dream.jsonl.zst` 作为日志缺失或外部服务做梦时的兜底依据，彻底隔离 `interests.yaml` 与 `proactive.jsonl.zst`。

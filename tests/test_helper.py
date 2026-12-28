@@ -147,8 +147,32 @@ try:
         pass
     main.CFG["targets"] = [target, second_target]
     targets_menu = main.build_targets_menu()
-    assert len(targets_menu.items) >= 6
-    assert "Ubuntu备用" in str(targets_menu.items[1].text)
+    target_menu_texts = [str(it.text) for it in targets_menu.items if getattr(it, "text", None)]
+    assert len(targets_menu.items) >= 8, target_menu_texts
+    assert any("Ubuntu备用" in txt for txt in target_menu_texts), target_menu_texts
+    assert any("发现本机 SSH 主机" in txt for txt in target_menu_texts), target_menu_texts
+    assert not any(txt == "巡检间隔" for txt in target_menu_texts), target_menu_texts
+
+    # OpenSSH 主机发现与去重导入（RFC 5737 文档网段，跳过 Git 托管域名）
+    with tempfile.TemporaryDirectory(prefix="reme-openssh-discover-") as disc_tmp:
+        ssh_dir = Path(disc_tmp)
+        (ssh_dir / "id_ed25519").write_text("dummy", encoding="utf-8")
+        cfg_file = ssh_dir / "config"
+        cfg_file.write_text(
+            "Host github.com\n  HostName ssh.github.com\n  User git\n\n"
+            "Host dev-vm # lab\n  HostName 192.0.2.15 # RFC 5737\n  User ubuntu\n  Port 2222\n",
+            encoding="utf-8",
+        )
+        discovered = main.tunnel_kit.scan_ssh_config_hosts(
+            cfg_file,
+            default_remote_port=22333,
+            existing_targets=[target],
+        )
+        assert [c["name"] for c in discovered] == ["dev-vm"], discovered
+        assert discovered[0]["host"] == "192.0.2.15" and discovered[0]["port"] == 2222
+        assert discovered[0]["remote_port"] == 22333 and discovered[0]["has_key"] is True
+        merged, added = main.tunnel_ui.merge_discovered_targets([target], discovered, default_remote_port=22333)
+        assert len(added) == 1 and added[0]["host"] == "192.0.2.15" and len(merged) == 2
 
     ok, detail = main.validate_install("minimal")
     assert ok, detail
@@ -1123,21 +1147,20 @@ main.seed_tunnels_wanted()
 assert main.TUNNEL_WANTED[_fake_key] is False, main.TUNNEL_WANTED
 
 # 3. 用户手动停掉的隧道不会被健康检查自动拉起
-main.TUNNEL_WANTED[_fake_key] = True
-main.TUNNEL_PROCS.clear()
-main.TUNNEL_STATE.clear()
-main.TUNNEL_STATE[_fake_key] = True
+main.CFG["start_tunnels_with_reme"] = True
+main.seed_tunnels_wanted()
+main.set_tunnel_state(_fake_target, True, announce=False)
+_tunnel_events.clear()
 main.stop_tunnel(_fake_target)
 assert main.TUNNEL_WANTED[_fake_key] is False, "手动停止必须清掉期望标记"
 assert _tunnel_icon.icon == "ok", "主动停止返回前应立即移除托盘黄色点"
 assert _tunnel_events[-1] == "T 隧道已断开", _tunnel_events
-main.TUNNEL_STATE.clear()
 main.refresh_tunnels()
 assert main.TUNNEL_STATE[_fake_key] is False, "刚停掉的隧道不应被自动重连"
 
 # 4. 主动启动发现隧道已经可用时，应在返回前立即显示黄色点
 main.probe_tunnel = lambda _target: True
-main.TUNNEL_STATE.clear()
+main.set_tunnel_state(_fake_target, False, announce=False)
 _tunnel_icon.icon = None
 ok, _detail = main.start_tunnel(_fake_target)
 assert ok is True
@@ -1148,8 +1171,7 @@ assert _tunnel_events[-1] == "T 隧道已连接", _tunnel_events
 #    （以前 refresh_tunnels 先无条件写 False，于是每个轮询周期都成对刷两条气泡）
 main.probe_tunnel = lambda _target: True
 main.TUNNEL_PROCS.clear()
-main.TUNNEL_WANTED[_fake_key] = True
-main.TUNNEL_STATE[_fake_key] = True
+main.set_tunnel_state(_fake_target, True, announce=False)
 _tunnel_events.clear()
 main.refresh_tunnels()
 assert main.TUNNEL_STATE[_fake_key] is True, "句柄为空但探测通过时应保持已连接"
@@ -1158,7 +1180,8 @@ assert not main.TUNNEL_PROCS, "探测通过时不该新建 ssh 转发进程"
 
 # 6. 期望连着的隧道掉线后会被重新尝试（尝试失败也无妨，关键是真去试了）
 main.probe_tunnel = _saved_tunnel_probe
-main.TUNNEL_WANTED[_fake_key] = True
+main.CFG["start_tunnels_with_reme"] = True
+main.seed_tunnels_wanted()
 started = []
 
 
@@ -1168,21 +1191,24 @@ def _recorded_command(target, remote=None):
 
 
 main.ssh_command = _recorded_command
-main.TUNNEL_PROCS.clear()
-main.TUNNEL_STATE.clear()
+main.set_tunnel_state(_fake_target, False, announce=False)
+_runner_h = main.TUNNEL_MANAGER._runners[_fake_key]
+_runner_h.state = main.tunnel_kit.STATE_NONE
+_runner_h.last_action = 0.0
 main.refresh_tunnels()
 assert started, "期望连着的隧道掉线后应当被重新拉起"
 
 # 7. 从未要求连接的目标不应被无谓地重试
-main.TUNNEL_WANTED.clear()
+main.CFG["start_tunnels_with_reme"] = False
+main.stop_tunnel(_fake_target, clear_wanted=True, stop_adopted=False)
 started.clear()
-main.TUNNEL_PROCS.clear()
-main.TUNNEL_STATE.clear()
+main.probe_tunnel = lambda _target: False
 main.refresh_tunnels()
 assert not started, "从未要求连接的隧道不该被自动拉起"
 
 main.CFG["targets"] = _saved_targets
 main.CFG["start_tunnels_with_reme"] = _saved_tunnels_on
+main.TUNNEL_MANAGER.sync_targets(main.CFG.get("targets", []))
 main.service_up = _saved_up
 main.probe_health = _saved_probe
 main.probe_tunnel = _saved_tunnel_probe

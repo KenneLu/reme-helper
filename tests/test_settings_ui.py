@@ -291,10 +291,11 @@ def build_steps(api):
 
     @step
     def vm_buttons_fit_their_labels():
-        # 防回归：之前按钮列太窄，“扫描密钥”四个字被裁掉
+        # 防回归：确认 TunnelTabFrame 工具条含发现主机、检测与扫描密钥按钮且文字不被裁切
         fit = api["vm_button_fit"]()
-        check("ssh 目标按钮：包含“扫描密钥…”且改到表格下方横排",
-              any(text.startswith("扫描密钥") for text in fit), str(list(fit)))
+        check("ssh 目标按钮：包含“发现 SSH 主机…”与“扫描密钥”",
+              any(text.startswith("扫描密钥") for text in fit)
+              and any("发现 SSH 主机" in text for text in fit), str(list(fit)))
         narrow = {text: size for text, size in fit.items() if size[0] < size[1]}
         check("ssh 目标按钮：每个按钮宽度都放得下自己的文字", not narrow, str(narrow))
 

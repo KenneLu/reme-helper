@@ -46,12 +46,24 @@ SUPPORTED_REME_VERSION = "0.4.2.3"
 
 # W6 状态贴图：4 形态全量图（D6）。绘制器在构建侧 src/icon_pipeline.py（与 main.py
 # 归一后零共享——运行时 tray_icons 只按档加载，包内零绘制代码）。
+# 采用 icons 2.2.0 尺寸感知 2 参绘制器 + tunnel_badge_artist：16px–64px 原分辨率绘制「R」与右下角黄点。
 import icon_pipeline as _ip
+from template.icons import tunnel_badge_artist as _tunnel_badge_artist
+
+
+def _ok_artist(_base, size):
+    return _ip.make_icon(True, False, size)
+
+
+def _down_artist(_base, size):
+    return _ip.make_icon(False, False, size)
+
+
 ICON_DRAW = _ip.make_taskbar_icon
 ICON_ASSET = None   # 手工资产派生不启用（B 方案：全代码绘制）
 ICON_STATE_ARTISTS = {
-    "ok": lambda base: _ip.make_icon(True, False, 256),
-    "ok_tunnel": lambda base: _ip.make_icon(True, True, 256),
-    "down": lambda base: _ip.make_icon(False, False, 256),
-    "down_tunnel": lambda base: _ip.make_icon(False, True, 256),
+    "ok": _ok_artist,
+    "ok_tunnel": _tunnel_badge_artist(_ok_artist),
+    "down": _down_artist,
+    "down_tunnel": _tunnel_badge_artist(_down_artist),
 }
