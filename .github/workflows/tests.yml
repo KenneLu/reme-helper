@@ -16,6 +16,7 @@ jobs:
     # non-ASCII print before reporting anything.
     env:
       PYTHONUTF8: "1"
+      DIY_TOOL_NO_DIALOG: "1"
     steps:
       - uses: actions/checkout@v4
         with:

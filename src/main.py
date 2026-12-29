@@ -3590,15 +3590,17 @@ def seed_tunnels_wanted() -> None:
     _sync_tunnel_mirrors()
 
 
-def notify(message: str) -> None:
+def notify(message: str) -> bool:
     log(message)
     if TRAY_ICON:
         try:
             TRAY_ICON.notify(message, t(APP_NAME))
+            return True
         except Exception as exc:  # noqa: BLE001 - 气泡发不出去不该影响动作本身，但必须留痕
             # 以前这里是 `pass`：气泡失败完全无声。而 notify() 是所有托盘动作的反馈通道，
             # 它坏掉的表现与"点了没反应"一模一样 —— 正是本次排查里最难分辨的那一类。
             log(f"balloon failed: {type(exc).__name__}: {exc}")
+    return False
 
 
 def run_action(function, refresh=True, notify_result=True) -> None:
@@ -7093,20 +7095,26 @@ def tray_check_reme_update() -> None:
 
 
 def tray_check_helper_update() -> None:
-    """托盘「检查 ReMe 助手更新…」：统一消息模式（模板 update_ui 1.1.0）。
+    """托盘「检查 ReMe 助手更新…」：统一消息模式（模板 update_ui 1.3.0）。
 
-    点击后立即提示「正在检查更新…」，1 秒后真正查询，再按结果发消息（已是最新 /
-    发现新版本 / 检查失败）。检查是轻动作，不再弹结果对话框。
+    单飞防重入、快速直查（耗时超 0.8s 再提示检查中）、错误/限频或勿扰态自动降级为可见弹窗。
     """
+    lang = i18n.current_lang()
+
     def check():
         ok, detail = check_helper_update(force=True)
+        last = HELPER_UPDATE_STATE.get("last_result")
+        if isinstance(last, dict):
+            return dict(last)
         return {"newer": bool(HELPER_UPDATE_STATE.get("newer")),
                 "latest": str(HELPER_UPDATE_STATE.get("latest") or ""),
-                "error": "" if ok else detail}
+                "error": "" if ok else str(HELPER_UPDATE_STATE.get("detail") or detail)}
 
     update_ui.run_check_flow(
-        check, notify, VERSION, lang=i18n.current_lang(),
-        on_result=lambda _result: refresh_tray_menu(force=True))
+        check, notify, VERSION, lang=lang,
+        log=log, app_name=t(APP_NAME),
+        on_result=lambda _result: refresh_tray_menu(force=True),
+        on_dialog=lambda title, msg, _kind="info": ui_dialog(title, msg, [(t("好"), None)]))
 
 
 def _helper_update_icon():
@@ -8099,7 +8107,8 @@ def check_helper_update(force: bool = False) -> tuple[bool, str]:
     缓存的“当时最新”会让运行期间新发布的版本永远查不到（1.2.19 实测：1.2.20 发了仍显示
     已是最新）。启动自动检查保持 force=False（省 GitHub 匿名配额）。
     """
-    result = update_helper.check_update(VERSION, force=force)
+    result = update_helper.check_update(VERSION, force=force, lang=i18n.current_lang(), log=log)
+    HELPER_UPDATE_STATE["last_result"] = dict(result)
     if result["error"]:
         # 网络瞬断等错误仅更新错误详情，不清零此前已发现的可用新版本状态。
         HELPER_UPDATE_STATE.update(checked=True, detail=result["error"])

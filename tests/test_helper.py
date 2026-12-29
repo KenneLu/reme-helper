@@ -683,7 +683,7 @@ _saved_update_notify = main.notify
 _saved_update_state = dict(main.HELPER_UPDATE_STATE)
 _update_messages = []
 def _fake_check(newer, latest="99.0.0"):
-    def _impl(current_version, force=False, repo=None):
+    def _impl(current_version, force=False, repo=None, lang="zh", base_url=None, log=None):
         # 模板真实 check_update 成功路径会经 _publish 更新模块状态；整体替换 mock 时
         # 必须手动同步，否则 update_ready() 恒空（实测踩过：外壳判"没有可用目标"）。
         main.update_helper._PUBLISHED["ready"] = latest if newer else None
@@ -737,7 +737,7 @@ try:
         _caller_tid = main.threading.get_ident()
         _check_tids = []
         _check_done = main.threading.Event()
-        def _bg_check(current_version, force=False, repo=None):
+        def _bg_check(current_version, force=False, repo=None, lang="zh", base_url=None, log=None):
             _check_tids.append((main.threading.get_ident(), force))
             _check_done.set()
             main.update_helper._PUBLISHED["ready"] = None

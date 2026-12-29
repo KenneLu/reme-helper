@@ -3,6 +3,12 @@
 本工具的开发记录（中文）。面向使用者的入口文档见 [中文 README](README.zh-CN.md) / [English README](README.md)；
 把客户端接入 ReMe 的步骤见 `docs/zh/setup.md`（也可在应用里「阅读接入文档」）。
 
+## Unreleased
+
+- **公共模板升级至 `diy-tool-kit v1.1.1`（更新防限频抗勿扰 + 单源打包 + 本地真包 OTA 预演与预检）**：
+  - 托盘与启动更新检查透传 `lang` 与 `log`（享受模板 `ETag` 304 免扣配额、限频冷却短路与公开页面兜底）；`tray_check_helper_update` 接入 `update_ui 1.3.0` 单飞防重入、保留结构化错误字段（消除双重前缀）并经 `ui_dialog` 提供错误/限频/勿扰可见兜底；
+  - `release.bat` 升级至模板统一预检发版脚本；`.github/workflows/release.yml` 切换为模板单源打包 `package_release.py`（`--layout nested`）并纳入第一档本地真包 OTA 预演与 PowerShell 退出码守卫；测试与构建注入 `DIY_TOOL_NO_DIALOG=1`。
+
 ## 1.2.30
 
 - **统一 OpenSSH 反向隧道编排与主机发现导入（接入 `diy-tool-kit v1.0.1`）**：升级 `src/template` 借条至 `diy-tool-kit v1.0.1`（`tunnel_kit 0.4.0` / `tunnel_ui 1.1.0` / `icons 2.2.0`），将多目标 SSH 反向隧道收敛至 `TunnelManager`（全路径系统 `ssh.exe`、`POST /health_check` 远端链路探活、防抖与指数退避自愈、逐参数精确匹配停止收养隧道及 `stderr` 首行错误采集），支持扫描 `~/.ssh` 私钥与 OpenSSH Agent，并新增从 `~/.ssh/config` 自动发现、并发免密测试与一键导入可连接主机能力。

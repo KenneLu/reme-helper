@@ -20,6 +20,7 @@ rem Build and test instances must never share the resident tray data
 rem root (config / log / quit.request). Pin it under build\ inside the
 rem repository so cleanup is atomic and the running user environment is untouched.
 set "REME_HELPER_DATA_DIR=%CD%\build\test-data"
+set "DIY_TOOL_NO_DIALOG=1"
 
 set RUN_AFTER=1
 set NOPAUSE=
@@ -504,6 +505,7 @@ rem Clear test isolation overrides before launching the built exe so the launche
 rem app uses the normal user data directory rather than build\test-data or release\config.json.
 set "REME_HELPER_CONFIG="
 set "REME_HELPER_DATA_DIR="
+set "DIY_TOOL_NO_DIALOG="
 if defined RUN_AFTER (
   echo [RUN] starting %APPNAME%.exe ...
   start "" "%FROZEN_EXE%"
