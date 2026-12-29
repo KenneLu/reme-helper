@@ -7102,17 +7102,14 @@ def tray_check_helper_update() -> None:
     lang = i18n.current_lang()
 
     def check():
-        ok, detail = check_helper_update(force=True)
-        last = HELPER_UPDATE_STATE.get("last_result")
-        if isinstance(last, dict):
-            return dict(last)
-        return {"newer": bool(HELPER_UPDATE_STATE.get("newer")),
-                "latest": str(HELPER_UPDATE_STATE.get("latest") or ""),
-                "error": "" if ok else str(HELPER_UPDATE_STATE.get("detail") or detail)}
+        result = update_helper.check_update(VERSION, force=True, lang=lang, log=log)
+        _apply_helper_update_result(result)
+        return dict(result)
 
+    # ui_dialog 内部已自动拼接 "{t(APP_NAME)} · {title}"，此处传 app_name="" 避免双重应用名前缀
     update_ui.run_check_flow(
         check, notify, VERSION, lang=lang,
-        log=log, app_name=t(APP_NAME),
+        log=log, app_name="",
         on_result=lambda _result: refresh_tray_menu(force=True),
         on_dialog=lambda title, msg, _kind="info": ui_dialog(title, msg, [(t("好"), None)]))
 
@@ -8100,6 +8097,20 @@ def http_error_hint(exc: Exception) -> str:
     return ""
 
 
+def _apply_helper_update_result(result: dict) -> tuple[bool, str]:
+    err = str(result.get("error") or "")
+    if err:
+        # 网络瞬断等错误仅更新错误详情，不清零此前已发现的可用新版本状态。
+        HELPER_UPDATE_STATE.update(checked=True, detail=err)
+        return False, t("检查更新失败：") + err
+    newer = bool(result.get("newer"))
+    latest = str(result.get("latest") or "")
+    HELPER_UPDATE_STATE.update(checked=True, latest=latest, newer=newer, detail="")
+    if newer:
+        return True, t("有新版本，点「下载并更新」会自动替换并重启") + f"（v{latest}）"
+    return True, t("已是最新版本") + f"（{VERSION}）"
+
+
 def check_helper_update(force: bool = False) -> tuple[bool, str]:
     """托盘「检查 ReMe 助手更新」：**只查、只提示**，绝不自动替换。
 
@@ -8108,16 +8119,7 @@ def check_helper_update(force: bool = False) -> tuple[bool, str]:
     已是最新）。启动自动检查保持 force=False（省 GitHub 匿名配额）。
     """
     result = update_helper.check_update(VERSION, force=force, lang=i18n.current_lang(), log=log)
-    HELPER_UPDATE_STATE["last_result"] = dict(result)
-    if result["error"]:
-        # 网络瞬断等错误仅更新错误详情，不清零此前已发现的可用新版本状态。
-        HELPER_UPDATE_STATE.update(checked=True, detail=result["error"])
-        return False, t("检查更新失败：") + result["error"]
-    newer = result["newer"]
-    HELPER_UPDATE_STATE.update(checked=True, latest=result["latest"], newer=newer, detail="")
-    if newer:
-        return True, t("有新版本，点「下载并更新」会自动替换并重启") + f"（v{result['latest']}）"
-    return True, t("已是最新版本") + f"（{VERSION}）"
+    return _apply_helper_update_result(result)
 
 
 def _report_failed_previous_update() -> None:
