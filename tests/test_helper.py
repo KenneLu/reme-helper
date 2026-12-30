@@ -38,6 +38,8 @@ try:
         assert "resource_watch_loop" not in config["jobs"]
         assert "dream_cron" in config["jobs"]
         assert "chat" not in config["jobs"]
+        assert "dream" in config["components"]["file_catalog"]
+        assert "resource" not in config["components"]["file_catalog"]
         assert config["service"]["mcp_enabled"] is True
         assert config["components"]["file_store"]["default"]["embedding_store"] == ""
 
@@ -58,6 +60,8 @@ try:
         config = yaml.safe_load(second.read_text(encoding="utf-8"))
         assert "as_llm" not in config["components"]
         assert "agent_wrapper" not in config["components"]
+        assert "dream" not in config["components"]["file_catalog"]
+        assert "resource" not in config["components"]["file_catalog"]
         assert config["components"]["file_store"]["default"]["backend"] == "faiss"
         assert config["components"]["file_store"]["default"]["embedding_store"] == "default"
         assert config["service"]["web_enabled"] is False

@@ -88,7 +88,7 @@ from PIL import Image, ImageDraw, ImageFont
 # 共享模板模块（来自 src/template/）：paths、log_kit、tray_kit、i18n、autostart、
 # update_helper、update_ui、temp_kit、tray_icons、tunnel_kit、tunnel_ui、icons 均已接入使用；
 # 应用差异参数由 src/app_params.py 与 src/template/appconfig.py 维护。
-VERSION = "1.2.31"
+VERSION = "1.2.32"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DEFAULT_REME_ROOT = r"H:\Tools\ReMe"
 MODE_NAMES = {"minimal": "基础模式", "full": "全功能模式", "custom": "自定义模式"}
@@ -2687,6 +2687,16 @@ def generate_mode_config(mode: str, destination: Path | None = None) -> Path:
     if not llm_needed:
         components.pop("as_llm", None)
         components.pop("agent_wrapper", None)
+    # 关掉自动整理或资料监听后，把对应的 file_catalog 一并摘掉：ReMe 在退出时会把
+    # 内存里已启动的 file_catalog 无条件回写磁盘（BaseFileCatalog._close -> dump），
+    # 若仍留着未启用的 dream 清单，代理做梦写进 dream.jsonl.zst 的新进度会在服务
+    # 优雅退场时被旧内存快照覆盖。
+    file_catalog = components.get("file_catalog")
+    if isinstance(file_catalog, dict):
+        if not selected.get("auto_dream"):
+            file_catalog.pop("dream", None)
+        if not selected.get("auto_resource"):
+            file_catalog.pop("resource", None)
     if selected.get("embedding"):
         emb = embedding_values()
         components["as_embedding"] = {

@@ -97,12 +97,35 @@ def run() -> int:
             check("minimal: as_llm / agent_wrapper / embedding removed",
                   not ({"as_llm", "agent_wrapper", "as_embedding", "embedding_store"} & comp_min),
                   sorted(comp_min))
+            fc_min = set(((gen_min.get("components") or {}).get("file_catalog") or {}))
+            check("minimal: unused dream/resource file_catalog removed, core catalogs kept",
+                  "dream" not in fc_min and "resource" not in fc_min
+                  and {"default", "digest", "proactive"} <= fc_min,
+                  sorted(fc_min))
 
             gen_c0 = generate("custom", minimal_features, {}, tmp)
             removals_c0 = main.custom_job_removals("custom", minimal_features)
             check("custom(no llm): jobs == upstream - removals",
                   set(gen_c0.get("jobs") or {}) == upstream_jobs - removals_c0,
                   sorted((upstream_jobs - removals_c0) ^ set(gen_c0.get("jobs") or {})))
+            fc_c0 = set(((gen_c0.get("components") or {}).get("file_catalog") or {}))
+            check("custom(dream=off, resource=off): dream/resource file_catalog removed",
+                  "dream" not in fc_c0 and "resource" not in fc_c0, sorted(fc_c0))
+
+            res_only_features = dict(custom_features)
+            res_only_features["auto_resource"] = True
+            res_only_features["auto_dream"] = False
+            gen_res_only = generate("custom", res_only_features, {}, tmp)
+            fc_res_only = set(((gen_res_only.get("components") or {}).get("file_catalog") or {}))
+            check("custom(dream=off, resource=on): dream removed while resource kept",
+                  "dream" not in fc_res_only and "resource" in fc_res_only, sorted(fc_res_only))
+
+            dream_on_features = dict(res_only_features)
+            dream_on_features["auto_dream"] = True
+            gen_dream_on = generate("custom", dream_on_features, {}, tmp)
+            fc_dream_on = set(((gen_dream_on.get("components") or {}).get("file_catalog") or {}))
+            check("custom(dream=on, resource=on): both dream and resource kept",
+                  {"dream", "resource"} <= fc_dream_on, sorted(fc_dream_on))
 
             gen_c1 = generate("custom", custom_features, {}, tmp)
             comp_c1 = set(gen_c1.get("components") or {})

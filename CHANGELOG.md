@@ -3,6 +3,10 @@
 本工具的开发记录（中文）。面向使用者的入口文档见 [中文 README](README.zh-CN.md) / [English README](README.md)；
 把客户端接入 ReMe 的步骤见 `docs/zh/setup.md`（也可在应用里「阅读接入文档」）。
 
+## 1.2.32
+
+- **修复关闭 `Auto Dream` 或 `Auto Resource` 后仍残留对应 `file_catalog` 导致优雅退场回写旧检查点**：`generate_mode_config()` 此前在基础模式或自定义模式中移除了 `dream_cron` / `auto_dream` 与 `resource_watch_loop` / `auto_resource`，但未同步清理 `components.file_catalog` 下已无任务引用的 `dream` 与 `resource` 项；由于 ReMe 的 `BaseFileCatalog._close()` 会在服务优雅退出时把内存中的旧清单无条件写回磁盘，代理做梦写入的新 `dream.jsonl.zst` 进度存在被旧内存快照覆盖的风险。现改为按功能开关同步剔除未启用的 `dream` / `resource` 清单（保留 `default`、`digest`、`proactive` 核心清单，重新开启对应功能时自动恢复），并补充结构与单测回归断言。
+
 ## 1.2.31
 
 - **公共模板升级至 `diy-tool-kit v1.1.2`（更新防限频抗勿扰 + 单源打包 + 本地真包 OTA 预演与预检）**：

@@ -129,7 +129,7 @@ release.bat        :: tag v<version> and push; CI publishes the zip
 
 `src/` holds the application, `tests/` the test suites (all `tests/test_*.py` run automatically before packaging),
 `scripts/` the build and the release-config generator, and `docs/` the documentation the app reads at runtime.
-The version lives in `src/main.py` (`VERSION`, currently `1.2.30`) — the single source of truth for the app,
+The version lives in `src/main.py` (`VERSION`, currently `1.2.32`) — the single source of truth for the app,
 the release folder name, and the git tag; pushing a `v*` tag triggers CI to publish a release. See
 [CHANGELOG.md](CHANGELOG.md) for version history.
 
